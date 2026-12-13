@@ -1,4 +1,4 @@
-# TokGrab
+# FastMediaDL
 
 A small, self-hosted media downloader built with plain Node.js and vanilla
 HTML/CSS/JS — no frameworks, no npm dependencies, no build step.
@@ -20,7 +20,7 @@ HTML/CSS/JS — no frameworks, no npm dependencies, no build step.
 - **Dailymotion** (`/dailymotion`) — public Dailymotion and dai.ly videos,
   assembled server-side from the HLS stream into one MP4 with audio.
 
-![TokGrab](public/favicon.svg)
+![FastMediaDL](public/favicon.svg)
 
 ## Features
 
@@ -111,15 +111,15 @@ discovery files, and the HTTP surface.
 | `TRUST_PROXY` | auto | Set to `1` behind a reverse proxy so rate limiting uses `X-Forwarded-For`. Auto-enabled on Koyeb (`KOYEB_*` env vars); set `0` to force it off |
 | `YT_DLP_PATH` | `yt-dlp` | Path to the yt-dlp binary used as the automatic fallback. Set to an empty string to disable the fallback |
 | `YT_DLP_COOKIES` | unset | Optional Netscape-format cookies file passed to yt-dlp. Helps with Instagram/Facebook posts that require a login |
-| `YT_DLP_TIMEOUT_MS` | `25000` | Maximum time for one yt-dlp extraction (5–120 seconds) |
+| `YT_DLP_TIMEOUT_MS` | `60000` | Maximum time for one yt-dlp extraction (5-180 seconds; Instagram can take 20-45s) |
 | `YT_DLP_CACHE_TTL_MS` | `120000` | How long a successful yt-dlp result is cached in memory |
 | `MEDIA_TIMEOUT_MS` | `600000` | Max time for a proxied media download (10 minutes) |
-| `PUBLIC_ORIGIN` | request host / Koyeb domain | Canonical origin used in canonical links, Open Graph URLs, robots.txt, sitemap.xml, and consent config. Set this in production, e.g. `https://tokgrab.example.com`. On Koyeb, `KOYEB_PUBLIC_DOMAIN` is used automatically when unset |
+| `PUBLIC_ORIGIN` | request host / Koyeb domain | Canonical origin used in canonical links, Open Graph URLs, robots.txt, sitemap.xml, and consent config. Set this in production, e.g. `https://fastmediadl.example.com`. On Koyeb, `KOYEB_PUBLIC_DOMAIN` is used automatically when unset |
 | `ADSENSE_CLIENT` | unset | Google AdSense client ID, e.g. `ca-pub-1234567890123456` or `pub-...`. Enables the AdSense script, meta tag, consent script, `ads.txt` line, and CSP entries |
 | `GOOGLE_SITE_VERIFICATION` | unset | Search Console verification token(s), comma-separated. Injected as `<meta name="google-site-verification">` on every page |
-| `CONTACT_EMAIL` | `support@tokgrab.example` | Address shown on the contact, privacy, terms, and DMCA pages. Set a real mailbox before submitting to AdSense |
+| `CONTACT_EMAIL` | `support@fastmediadl.example` | Address shown on the contact, privacy, terms, and DMCA pages. Set a real mailbox before submitting to AdSense |
 | `EXPAND_TIMEOUT_MS` | `8000` | Per-hop timeout (3–20 s) when expanding TikTok/Facebook/Instagram short links |
-| `SNAPSAVE_TIMEOUT_MS` | `25000` | Timeout for the SnapSave fallback service (5–60 s) |
+| `SNAPSAVE_TIMEOUT_MS` | `15000` | Timeout for the SnapSave fallback service (5–60 s) |
 | `FBDOWNLOADER_TIMEOUT_MS` | `25000` | Timeout for the FBDownloader fallback service (5–60 s) |
 | `GENERIC_API_TIMEOUT_MS` | `15000` | Timeout for an operator-configured generic JSON API (3–60 s) |
 | `RESOLVE_CACHE_TTL_MS` | `120000` | How long a **successful** TikTok/Facebook/Instagram resolution is cached in memory (0 disables). Failures are never cached |
@@ -140,10 +140,10 @@ See [`.env.example`](.env.example) for every variable with placeholders. Provide
 Example:
 
 ```bash
-PUBLIC_ORIGIN=https://tokgrab.example.com \
+PUBLIC_ORIGIN=https://fastmediadl.example.com \
 ADSENSE_CLIENT=ca-pub-1234567890123456 \
 GOOGLE_SITE_VERIFICATION=your-search-console-token \
-CONTACT_EMAIL=support@tokgrab.example.com \
+CONTACT_EMAIL=support@fastmediadl.example.com \
 HOST=0.0.0.0 \
 TRUST_PROXY=1 \
 npm start
@@ -189,7 +189,7 @@ Current crawlable routes:
 | `/vk` | VK video downloader |
 | `/vimeo` | Vimeo video downloader |
 | `/dailymotion` | Dailymotion video downloader |
-| `/about` | About TokGrab |
+| `/about` | About FastMediaDL |
 | `/contact` | Contact |
 | `/privacy` | Privacy Policy |
 | `/terms` | Terms of Use |
@@ -327,22 +327,24 @@ resolution time — never cookies or credentials.
 
 ### Resolver order: native first, public services second, yt-dlp last
 
-Every tool validates the link and runs its native resolver first. If that
-resolver fails or returns no downloadable media, platform-specific public
+Instagram is resolved **only by yt-dlp** (video-only + audio streams are muxed
+through ffmpeg when needed, or the sound-bearing progressive stream is served
+directly). Every other platform validates the link and runs its native resolver
+first; if that fails or returns no downloadable media, platform-specific public
 services are tried next (TikWM and SnapSave for TikTok, FBDownloader then
-SnapSave for Facebook, SnapSave for Instagram, plus an optional
-operator-configured JSON API — see `*_API_URL_TEMPLATE`), and only then does
-TokGrab automatically start yt-dlp with `--dump-single-json --no-playlist
---skip-download` and map its output into the same response shape the frontend
-already uses. The fallback only selects progressive MP4/WebM formats whose host
-is on the media allow-list, and HLS-only results are left to the native
-resolvers. Third-party calls use per-service timeouts, at most one retry with
-exponential backoff for transient failures, and small per-service concurrency
+SnapSave for Facebook, plus an optional operator-configured JSON API — see
+`*_API_URL_TEMPLATE`), and only then does FastMediaDL start yt-dlp with
+`--dump-single-json --no-playlist --skip-download` and map its output into the
+same response shape the frontend already uses. The fallback only selects
+progressive MP4/WebM formats whose host is on the media allow-list, and HLS-only
+results are left to the native resolvers. Third-party calls use per-service
+timeouts, at most one retry with exponential backoff for transient failures, and
+small per-service concurrency
 caps. No downloadable URL is ever invented: every link returned comes from an
 actual resolver or service response and passes the media host allow-list.
 
 Some platforms (TikTok in particular) sign CDN URLs to the cookie jar that
-created them, so replaying those URLs through `/api/media` returns 403. TokGrab
+created them, so replaying those URLs through `/api/media` returns 403. FastMediaDL
 therefore registers each yt-dlp result under an unguessable in-memory token and
 streams the bytes from `/api/ytdlp/media`. The token expires after an hour, the
 route never accepts a user-supplied URL, and only four streams run at once. The
@@ -380,7 +382,7 @@ through GetInSaver's Pinterest API; InterAPI is tried afterwards only when
 ### Facebook
 
 Facebook's normal post pages often return a login shell or an error for
-logged-out visitors. TokGrab reads the public Open Graph metadata, then asks
+logged-out visitors. FastMediaDL reads the public Open Graph metadata, then asks
 Facebook's plugin video player (`/plugins/video.php`) for the MP4 renditions
 (`hd_src` / `sd_src`). The legacy embed player is used as a second fallback.
 HD is preferred; SD is used when HD is `null`. Links to media are allow-listed
@@ -390,7 +392,7 @@ Public photo posts are best-effort: if the page exposes an `og:image`, it is
 shown and downloadable. Many `/photo/?fbid=…` links now require a login, in
 which case the resolver returns a clear error instead of guessing.
 
-When the native extraction finds nothing, TokGrab falls back to FBDownloader
+When the native extraction finds nothing, FastMediaDL falls back to FBDownloader
 (`POST https://fbdownloader.to/api/ajaxSearch`, with the session tokens read
 from its homepage at runtime), which returns SD/HD MP4 renditions of public
 videos and reels; SnapSave is tried next, then yt-dlp. `fb.watch` and
@@ -401,7 +403,7 @@ videos and reels; SnapSave is tried next, then yt-dlp. `fb.watch` and
 
 Threads is resolved by scraping, not an API. Threads serves a login shell to
 ordinary anonymous requests, but link-preview crawlers receive the
-server-rendered post: TokGrab fetches the canonical `/@user/post/<code>` page
+server-rendered post: FastMediaDL fetches the canonical `/@user/post/<code>` page
 with a crawler user agent, parses the `data-sjs` JSON blobs, and reads
 `video_versions` (largest first), `image_versions2.candidates` and
 `carousel_media`. If the canonical page is a shell, the public `/embed`
@@ -413,47 +415,42 @@ Private or login-gated posts are never bypassed.
 
 ### Instagram
 
-Instagram's normal post page is a JavaScript shell for logged-out visitors.
-TokGrab instead requests the public `/p|reel|tv/<code>/embed/captioned/` page
-with a link-preview crawler user agent. That response contains a doubly encoded
-`contextJSON` payload; the resolver decodes it twice, finds the
-`shortcode_media` object whose shortcode matches the link, and reads the
-progressive `video_url`, the largest `display_resources` image, and
-`edge_sidecar_to_children` for carousel slides. No cookies, tokens or login are
-used. Posts that only expose a streaming manifest without an MP4 return a clear
-"not available without a login" error.
+Instagram is resolved **only by yt-dlp**. The old direct embed scraper,
+SnapSave, and generic-API paths were measured failing against Instagram's
+current login wall and IP blocks, and each one only delayed the request by
+10–20 seconds before yt-dlp ran anyway, so they were removed from the
+Instagram flow.
 
-If Instagram blocks the server IP, the post is sent to SnapSave
-(`POST https://snapsave.app/action.php?lang=en`) as a fallback; its packed
-JavaScript response is decoded locally (never evaluated) and the download
-links are parsed from the resulting HTML. Instagram oEmbed is consulted only
-to fill a missing title/author and never gates the download. Private,
-deleted or login-gated posts get a clear error — private content is not and
-cannot be downloaded.
+yt-dlp is tried first, and when the stream it selects already carries audio
+(Instagram's progressive MP4) FastMediaDL serves that file **directly** — no
+extra processing. Only when the best stream is video-only does it merge it
+with the audio stream through **ffmpeg** (`-f "<video>+<audio>"
+--merge-output-format mp4`). Merged files are written to a temporary MP4
+(the writable `/tmp` tmpfs in Docker), streamed to the browser with Range
+support, and **deleted immediately** — when streaming ends, when the client
+disconnects or refreshes, and on errors. A sweeper clears any crash leftover
+(`fastmediadl-merge-*`, older than `MERGE_TEMP_MAX_AGE_MS`, default 2 minutes)
+at startup, every 5 minutes, and on the next resolve, so no video is kept on
+the VPS. If ffmpeg is missing, the best combined stream is used so downloads
+still have sound. The Docker image installs ffmpeg; bare-metal needs
+`ffmpeg` on PATH or `FFMPEG_PATH`. Startup logs show whether ffmpeg was
+found.
 
-When the operator configures the optional self-hosted providers, Instagram
-resolution runs as a chain — Cobalt → direct embed → SnapSave →
-generic API → yt-dlp (`INSTAGRAM_PROVIDER_ORDER`): the first provider that
-returns usable downloadable media wins, failures are classified (timeout,
-unavailable, rate-limited, empty, private, …) and logged per provider as
-`[instagram-resolve] provider=… status=… reason=…`, and definitive
-private/login/removed verdicts stop the chain with a clean error. Cobalt
-tunnels are streamed through short-lived
-`/api/provider/media` tokens so private service URLs never reach the
-browser. Cobalt is inert until `COBALT_API_URL` is set. Cobalt also acts as
-a fallback step for TikTok, Facebook, Pinterest, Vimeo and Dailymotion
-where upstream supports those platforms (Threads has no Cobalt service and
-goes straight to yt-dlp). Attempts are time-boxed tightly (10s provider
-timeout by default) and a freshly-down Cobalt is skipped instantly. See
-[docs/instagram-providers.md](docs/instagram-providers.md) for deployment
-(Docker Compose runs Cobalt privately beside the app), resource limits,
-and health endpoints.
+Log line: `[instagram-resolve] provider=ytdlp status=success durationMs=…
+audio=yes`. Private, deleted or login-gated posts get one clean error and
+are never bypassed. See
+[docs/instagram-providers.md](docs/instagram-providers.md) for details.
+
+Cobalt is no longer used for Instagram. It remains a fallback for TikTok,
+Facebook, Pinterest, Vimeo and Dailymotion (where upstream supports those
+platforms), streams its tunnel URLs through short-lived
+`/api/provider/media` tokens, and is inert until `COBALT_API_URL` is set.
 
 ### VK
 
 VK video pages expose their player data through an internal AJAX endpoint
 (`vk.com/al_video.php?act=show&al=1&video=<oid>_<id>`). The response is a JSON
-object wrapped in an HTML comment and encoded as windows-1251. TokGrab decodes
+object wrapped in an HTML comment and encoded as windows-1251. FastMediaDL decodes
 it, finds the object holding `player.params[0]`, and reads the direct MP4 URLs
 (`url240` through `url1440`), title, description, duration, author, cover and
 engagement counters. Media is proxied through `/api/media` with a VK referer;
@@ -467,7 +464,7 @@ configured. `vkvideo.ru` and `clip` links are normalized alongside `vk.com`.
 
 ### Vimeo
 
-Vimeo's public API requires an app token, so TokGrab requests a client-credentials
+Vimeo's public API requires an app token, so FastMediaDL requests a client-credentials
 token with the same public Android app credentials Vimeo ships in its own client,
 then calls `GET /videos/{id}` for metadata and progressive `files` / `download`
 MP4s. Unlisted links keep their `h=` hash. The largest rendition is preferred;
@@ -477,11 +474,11 @@ resolved without the owner's token. When `VIMEO_ACCESS_TOKEN` (or the client
 id/secret pair) is configured, videos that expose no public files are retried
 through the official API with the operator's `video_files` scope; videos that
 still expose nothing return a clear permission message — not every public
-Vimeo video is downloadable, and TokGrab does not claim otherwise.
+Vimeo video is downloadable, and FastMediaDL does not claim otherwise.
 
 ### Dailymotion
 
-Dailymotion exposes only HLS. TokGrab reads the public player metadata
+Dailymotion exposes only HLS. FastMediaDL reads the public player metadata
 (`/player/metadata/video/{id}`) to find the master manifest and video details.
 The CDN intermittently rejects plain HTTP/1.1 manifest requests, so the resolver
 uses HTTP/2 with a desktop referer and a few fresh retries. It then picks the
@@ -512,7 +509,7 @@ their environment variables are set (see [Configuration](#configuration) and
 | VK | Public player parameters | Official `video.get` (`VK_API_TOKEN`) and/or a configured downloader API (`VK_DOWNLOADER_API_*`) | VK token from a VK app; third-party API terms/pricing vary |
 | Threads | Crawler-UA page scraping (+ `/embed` fallback) | yt-dlp when the page is unreadable | Free |
 | TikTok | Direct page + TikWM | SnapSave, generic template API | TikWM/SnapSave free public endpoints; generic template is operator-chosen |
-| Instagram | Public embed payload | SnapSave, generic template API | Free public endpoint; generic template is operator-chosen |
+| Instagram | yt-dlp (only) | ffmpeg for video+audio muxing | Free (local binaries) |
 | Facebook | Plugin player + embed | FBDownloader, SnapSave, generic template API | Free public endpoints; generic template is operator-chosen |
 
 When a provider is not configured, its adapter returns `null` and resolution
@@ -532,13 +529,13 @@ bundled Windows runtime and the Windows yt-dlp binary in `tools/` are excluded
 via `.dockerignore` and `.gitignore`.
 
 ```bash
-docker build -t tokgrab .
-docker run -d --name tokgrab \
+docker build -t fastmediadl .
+docker run -d --name fastmediadl \
   -p 3000:3000 \
-  -e PUBLIC_ORIGIN=https://tokgrab.example.com \
+  -e PUBLIC_ORIGIN=https://fastmediadl.example.com \
   -e TRUST_PROXY=1 \
   --restart unless-stopped \
-  tokgrab
+  fastmediadl
 ```
 
 ### Docker Compose
@@ -550,9 +547,9 @@ docker compose logs -f
 ```
 
 The Compose stack also runs the optional Cobalt service (official
-`ghcr.io/imputnet/cobalt:11` image) on a private network with TokGrab, with
+`ghcr.io/imputnet/cobalt:11` image) on a private network with FastMediaDL, with
 no published ports, healthchecks, restart policies, and memory/CPU limits.
-TokGrab keeps serving every platform if Cobalt is down. See
+FastMediaDL keeps serving every platform if Cobalt is down. See
 [docs/instagram-providers.md](docs/instagram-providers.md) for
 configuration and RAM guidance.
 
@@ -590,9 +587,9 @@ of the app.
 TikTok and Instagram aggressively block datacenter IP ranges. A request that
 works from a home connection can return a WAF challenge or a login shell from
 Koyeb even though the same code and version work locally. This is an upstream
-IP-reputation block, not a bug in TokGrab.
+IP-reputation block, not a bug in FastMediaDL.
 
-TokGrab retries TikTok's mobile page and Instagram's mobile embed, which
+FastMediaDL retries TikTok's mobile page and Instagram's mobile embed, which
 sometimes get through where the desktop page is challenged, and then falls back
 to yt-dlp. Those fallbacks are best-effort. If Instagram or Facebook asks for a
 login, mount a cookies file and point `YT_DLP_COOKIES` at it. yt-dlp cannot
@@ -614,15 +611,19 @@ The resolver logs make the cause explicit:
 - `[instagram-resolve] Instagram blocked this server IP and yt-dlp also failed.`
 - `[resolve] yt-dlp fallback failed: ...`
 
+> Full deployment walkthrough and post-deploy SEO checklist:
+> [docs/deploy.md](docs/deploy.md).
+
 ## One-click VPS install (Ubuntu / Debian)
 
 The included `install-vps.sh` sets up the whole stack on a fresh VPS:
 
 - Node.js 24 LTS
 - The official yt-dlp binary for x86_64, aarch64 or armv7l
+- ffmpeg (Instagram video+audio muxing; installed via apt)
 - Nginx as a streaming reverse proxy (`proxy_buffering off`)
-- A hardened systemd service running as the unprivileged `tokgrab` user
-- `/etc/tokgrab/tokgrab.env` with `HOST`, `PORT`, `TRUST_PROXY`,
+- A hardened systemd service running as the unprivileged `fastmediadl` user
+- `/etc/fastmediadl/fastmediadl.env` with `HOST`, `PORT`, `TRUST_PROXY`,
   `PUBLIC_ORIGIN`, `CONTACT_EMAIL`, `ADSENSE_CLIENT`,
   `GOOGLE_SITE_VERIFICATION`, `YT_DLP_PATH` and optional `YT_DLP_COOKIES`
 - UFW on regular VPS hosts; native iptables + `netfilter-persistent` on Oracle
@@ -641,7 +642,7 @@ The script asks for:
 
 | Prompt | Notes |
 | --- | --- |
-| Domain | e.g. `tokgrab.example.com`. Blank serves HTTP on the server IP |
+| Domain | e.g. `fastmediadl.example.com`. Blank serves HTTP on the server IP |
 | Let's Encrypt email | Used for certificate expiry notices |
 | Public contact email | Shown on the contact/privacy/legal pages |
 | AdSense client ID | Optional; can be added later |
@@ -654,7 +655,7 @@ want HTTPS on the first pass. If Certbot fails, add the DNS record and rerun
 ### Non-interactive install
 
 ```bash
-sudo DOMAIN=tokgrab.example.com \
+sudo DOMAIN=fastmediadl.example.com \
   LETSENCRYPT_EMAIL=you@example.com \
   CONTACT_EMAIL=support@example.com \
   ADSENSE_CLIENT=ca-pub-1234567890123456 \
@@ -694,10 +695,10 @@ a logged-in browser in Netscape format, upload the file, and point the service
 at it:
 
 ```bash
-sudo install -m 600 cookies.txt /etc/tokgrab/cookies.txt
-sudo sed -i '/^YT_DLP_COOKIES=/d' /etc/tokgrab/tokgrab.env
-echo 'YT_DLP_COOKIES=/etc/tokgrab/cookies.txt' | sudo tee -a /etc/tokgrab/tokgrab.env
-sudo systemctl restart tokgrab
+sudo install -m 600 cookies.txt /etc/fastmediadl/cookies.txt
+sudo sed -i '/^YT_DLP_COOKIES=/d' /etc/fastmediadl/fastmediadl.env
+echo 'YT_DLP_COOKIES=/etc/fastmediadl/cookies.txt' | sudo tee -a /etc/fastmediadl/fastmediadl.env
+sudo systemctl restart fastmediadl
 ```
 
 Cookies expire. Refresh the file and restart the service when Instagram or
@@ -706,10 +707,10 @@ Facebook starts asking for a login again.
 ### Manage the service
 
 ```bash
-systemctl status tokgrab
-journalctl -u tokgrab -f
-sudo nano /etc/tokgrab/tokgrab.env   # edit settings
-sudo systemctl restart tokgrab
+systemctl status fastmediadl
+journalctl -u fastmediadl -f
+sudo nano /etc/fastmediadl/fastmediadl.env   # edit settings
+sudo systemctl restart fastmediadl
 ```
 
 ### Update the app
@@ -723,17 +724,17 @@ sudo bash install-vps.sh
 
 > The installer excludes `tools/` (the bundled Windows runtime and
 > `yt-dlp.exe`), `test/`, `.git/`, Windows launcher `start.cmd` and `*.zip`
-> archives when copying to `/opt/tokgrab`. It installs a Linux yt-dlp binary
+> archives when copying to `/opt/fastmediadl`. It installs a Linux yt-dlp binary
 > separately.
 
 ## Deploy on a VPS (Ubuntu + Docker + Caddy)
 
-1. Install Docker and upload/clone the project to `/opt/tokgrab`.
+1. Install Docker and upload/clone the project to `/opt/fastmediadl`.
 2. Add a DNS `A`/`AAAA` record for your domain.
 3. Create `/etc/caddy/Caddyfile`:
 
    ```caddyfile
-   tokgrab.example.com {
+   fastmediadl.example.com {
        encode zstd gzip
        reverse_proxy 127.0.0.1:3000 {
            # Stream video instead of buffering whole files in memory.
@@ -748,10 +749,10 @@ sudo bash install-vps.sh
    APP_PORT=3000
    BIND_ADDR=127.0.0.1
    TRUST_PROXY=1
-   PUBLIC_ORIGIN=https://tokgrab.example.com
+   PUBLIC_ORIGIN=https://fastmediadl.example.com
    ADSENSE_CLIENT=ca-pub-1234567890123456
    GOOGLE_SITE_VERIFICATION=your-token
-   CONTACT_EMAIL=support@tokgrab.example.com
+   CONTACT_EMAIL=support@fastmediadl.example.com
    ```
 
 5. Start with `docker compose up -d --build`, reload Caddy, and allow only SSH,
@@ -759,7 +760,7 @@ sudo bash install-vps.sh
 
 Nginx works too: proxy to `127.0.0.1:3000`, set `Host` and
 `X-Forwarded-Proto`, and disable buffering for streams (`proxy_buffering off`).
-For a systemd install, run `node /opt/tokgrab/server.js` with
+For a systemd install, run `node /opt/fastmediadl/server.js` with
 `HOST=127.0.0.1`, `TRUST_PROXY=1`, and the SEO/AdSense variables above.
 
 ## Project layout
@@ -826,7 +827,7 @@ tiktok-downloader/
   have no media on the Threads page itself; open the original post instead.
 - **An Instagram link fails** — private, deleted, age-gated or region-locked posts
   cannot be read without cookies. Some public videos are only served as streaming
-  manifests with no downloadable MP4; TokGrab reports that instead of guessing.
+  manifests with no downloadable MP4; FastMediaDL reports that instead of guessing.
 - **A VK link fails** — the video is private, friends-only, age-restricted,
   deleted or region-locked, or the upload disables playback outside VK. Public
   `vk.com/video…`, `vkvideo.ru/video…` and `video_ext.php` links work.
@@ -835,12 +836,12 @@ tiktok-downloader/
   Unlisted links need their full `h=` hash.
 - **A Dailymotion link fails or preview is slow** — the video may be private,
   geo-blocked, or the CDN is rate-limiting. Dailymotion only serves HLS, so
-  TokGrab fetches fragments live; longer videos take a few seconds to start.
+  FastMediaDL fetches fragments live; longer videos take a few seconds to start.
 - **429 Too many requests** — the resolver allows 20 requests per minute per IP;
   wait a minute. Behind a proxy, set `TRUST_PROXY=1` (auto-detected on Koyeb).
 - **TikTok/Instagram work locally but fail after deploying to Koyeb, AWS,
   Oracle Cloud, Render, Fly or another cloud** — those platforms use datacenter
-  IP ranges. TokGrab automatically falls back to yt-dlp, but yt-dlp cannot
+  IP ranges. FastMediaDL automatically falls back to yt-dlp, but yt-dlp cannot
   change the server's IP reputation. Check the service logs for
   `TikTok blocked the direct request` or
   `Instagram blocked this server IP and yt-dlp also failed`. For Instagram or
@@ -862,5 +863,5 @@ tiktok-downloader/
 This tool is intended for personal, offline use. Media belongs to its creators.
 Do not re-upload or monetise content you do not own, and respect the terms of
 TikTok, Pinterest, Meta/Facebook, Threads, Instagram, VK, Vimeo, Dailymotion, and
-any other platform. TokGrab is not affiliated with, endorsed by, or sponsored by
+any other platform. FastMediaDL is not affiliated with, endorsed by, or sponsored by
 those platforms.

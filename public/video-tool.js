@@ -9,7 +9,7 @@ const config = (() => {
     endpoint: data.endpoint || '',
     label: data.label || 'Video',
     placeholder: data.placeholder || 'Paste a video link…',
-    recentKey: data.recentKey || 'tokgrab:video:recent',
+    recentKey: data.recentKey || 'fastmediadl:video:recent',
     typeLabel: data.typeLabel || 'Video',
     badge: data.badge || 'Public video',
     nickname: data.nickname || 'Video creator',
@@ -121,7 +121,12 @@ async function copyText(text) {
 
 function readRecent() {
   try {
-    const value = JSON.parse(localStorage.getItem(config.recentKey) || '[]');
+    const legacyKey = String(config.recentKey || '').replace('fastmediadl:', 'tokgrab:');
+    const value = JSON.parse(
+      localStorage.getItem(config.recentKey) ||
+        (legacyKey ? localStorage.getItem(legacyKey) : null) ||
+        '[]'
+    );
     return Array.isArray(value) ? value.filter((item) => item && item.url) : [];
   } catch {
     return [];

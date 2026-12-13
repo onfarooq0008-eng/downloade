@@ -1,7 +1,7 @@
 services:
-  tokgrab:
+  fastmediadl:
     build: .
-    image: tokgrab:latest
+    image: fastmediadl:latest
     restart: unless-stopped
     init: true
     ports:
@@ -16,13 +16,12 @@ services:
       # Optional yt-dlp fallback configuration.
       YT_DLP_PATH: "${YT_DLP_PATH:-yt-dlp}"
       YT_DLP_COOKIES: "${YT_DLP_COOKIES:-}"
-      # Self-hosted Cobalt (Instagram first, plus TikTok/Facebook/Pinterest/
-      # Vimeo/Dailymotion fallbacks) on the private "providers" network.
-      # TokGrab still works for every platform if Cobalt is down.
+      # Self-hosted Cobalt: fallback for TikTok/Facebook/Pinterest/Vimeo/
+      # Dailymotion. Instagram resolves through yt-dlp directly. Runs on the
+      # private "providers" network; FastMediaDL still works if Cobalt is down.
       COBALT_API_URL: "${COBALT_API_URL:-http://cobalt:9000}"
       COBALT_API_KEY: "${COBALT_API_KEY:-}"
       COBALT_ENABLED: "${COBALT_ENABLED:-true}"
-      INSTAGRAM_PROVIDER_ORDER: "${INSTAGRAM_PROVIDER_ORDER:-cobalt,direct,snapsave,generic,ytdlp}"
     depends_on:
       - cobalt
     read_only: true
@@ -36,7 +35,7 @@ services:
 
   # Cobalt (https://github.com/imputnet/cobalt) — official image, pinned to
   # the v11 line per upstream's example compose. No ports are published:
-  # only TokGrab can reach it, over the private "providers" network.
+  # only FastMediaDL can reach it, over the private "providers" network.
   cobalt:
     image: ghcr.io/imputnet/cobalt:11
     init: true
@@ -47,18 +46,18 @@ services:
     tmpfs:
       - /tmp
     environment:
-      # Must match how TokGrab reaches the instance: tunnel URLs are
+      # Must match how FastMediaDL reaches the instance: tunnel URLs are
       # generated from this value.
       API_URL: "http://cobalt:9000/"
       API_PORT: "9000"
-      # Keep tunnels alive longer than TokGrab's 120s resolve cache.
+      # Keep tunnels alive longer than FastMediaDL's 120s resolve cache.
       TUNNEL_LIFESPAN: "${COBALT_TUNNEL_LIFESPAN:-900}"
       RATELIMIT_WINDOW: "60"
       RATELIMIT_MAX: "${COBALT_RATELIMIT_MAX:-60}"
       # Optional API-key auth (the network is already private; enable if
       # you prefer defence in depth): copy deploy/cobalt/keys.example.json
       # to deploy/cobalt/keys.json, replace the UUID with your own, set the
-      # same UUID as COBALT_API_KEY for TokGrab, then uncomment both lines:
+      # same UUID as COBALT_API_KEY for FastMediaDL, then uncomment both lines:
       # API_KEY_URL: "file:///keys.json"
     # volumes:
     #   - ./deploy/cobalt/keys.json:/keys.json:ro
@@ -78,7 +77,7 @@ services:
 
 # Private bridge network for the Cobalt service: outbound internet works
 # (Cobalt must reach the platforms), but nothing is published inbound —
-# only TokGrab, which is also attached here, can reach port 9000.
+# only FastMediaDL, which is also attached here, can reach port 9000.
 # Deliberately NOT `internal: true`, which would block its egress.
 networks:
   providers:

@@ -13,7 +13,10 @@
 
   var state = 'denied';
   try {
-    if (localStorage.getItem('tokgrab:consent') === 'accepted') {
+    if (
+      localStorage.getItem('fastmediadl:consent') === 'accepted' ||
+      localStorage.getItem('tokgrab:consent') === 'accepted'
+    ) {
       state = 'granted';
     }
   } catch (error) {

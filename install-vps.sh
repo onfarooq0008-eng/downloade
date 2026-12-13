@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
-# TokGrab one-click installer for Ubuntu / Debian VPS.
+# FastMediaDL one-click installer for Ubuntu / Debian VPS.
 #
 # Usage (from the project root):
 #   sudo bash install-vps.sh
 #
 # Fully non-interactive example:
-#   sudo DOMAIN=tokgrab.example.com \
+#   sudo DOMAIN=fastmediadl.example.com \
 #        LETSENCRYPT_EMAIL=you@example.com \
 #        CONTACT_EMAIL=support@example.com \
 #        ADSENSE_CLIENT=ca-pub-1234567890123456 \
@@ -15,7 +15,7 @@
 #
 # What it does:
 #   - installs Node.js 24, yt-dlp, Nginx, Certbot and the host firewall tools
-#   - copies the app to /opt/tokgrab and runs it as an unprivileged user
+#   - copies the app to /opt/fastmediadl and runs it as an unprivileged user
 #   - creates a systemd service with a private environment file
 #   - configures Nginx as a streaming reverse proxy
 #   - opens HTTP/HTTPS in UFW or OCI's iptables rules
@@ -24,12 +24,12 @@
 
 set -euo pipefail
 
-APP_NAME="tokgrab"
-APP_DIR="/opt/tokgrab"
-CONF_DIR="/etc/tokgrab"
-ENV_FILE="${CONF_DIR}/tokgrab.env"
-SERVICE_FILE="/etc/systemd/system/tokgrab.service"
-NGINX_SITE="/etc/nginx/sites-available/tokgrab"
+APP_NAME="fastmediadl"
+APP_DIR="/opt/fastmediadl"
+CONF_DIR="/etc/fastmediadl"
+ENV_FILE="${CONF_DIR}/fastmediadl.env"
+SERVICE_FILE="/etc/systemd/system/fastmediadl.service"
+NGINX_SITE="/etc/nginx/sites-available/fastmediadl"
 APP_PORT="${APP_PORT:-3000}"
 
 RED='\033[0;31m'
@@ -38,7 +38,7 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-log()  { printf '%b[tokgrab]%b %s\n' "$BLUE" "$NC" "$*"; }
+log()  { printf '%b[fastmediadl]%b %s\n' "$BLUE" "$NC" "$*"; }
 ok()   { printf '%b[ok]%b %s\n' "$GREEN" "$NC" "$*"; }
 warn() { printf '%b[warn]%b %s\n' "$YELLOW" "$NC" "$*"; }
 die()  { printf '%b[error]%b %s\n' "$RED" "$NC" "$*" >&2; exit 1; }
@@ -52,7 +52,7 @@ is_oracle_cloud() {
 }
 
 [[ "${EUID}" -eq 0 ]] || die "Run this script with sudo: sudo bash install-vps.sh"
-[[ -f "server.js" && -d "public" ]] || die "Run this from the TokGrab project root (the folder containing server.js)."
+[[ -f "server.js" && -d "public" ]] || die "Run this from the FastMediaDL project root (the folder containing server.js)."
 
 if [[ -d "${APP_DIR}" && "$(pwd -P)" == "$(cd "${APP_DIR}" && pwd -P)" ]]; then
   die "Run this from the uploaded project directory, not from ${APP_DIR}."
@@ -96,11 +96,11 @@ fi
 # Prompts (skipped when stdin is not a terminal or NONINTERACTIVE=1)
 # ---------------------------------------------------------------------------
 if [[ -t 0 && -z "${NONINTERACTIVE:-}" ]]; then
-  printf '\n%b\n' "${BLUE}TokGrab VPS setup${NC}"
+  printf '\n%b\n' "${BLUE}FastMediaDL VPS setup${NC}"
   printf "A domain with a DNS A record pointing at this server enables free HTTPS.\n"
   printf "Leave the domain blank to serve plain HTTP on the server IP.\n\n"
 
-  read -r -p "Domain (e.g. tokgrab.example.com) [${DEFAULT_DOMAIN}]: " INPUT_DOMAIN
+  read -r -p "Domain (e.g. fastmediadl.example.com) [${DEFAULT_DOMAIN}]: " INPUT_DOMAIN
   DOMAIN="${INPUT_DOMAIN:-${DEFAULT_DOMAIN}}"
 
   read -r -p "Let's Encrypt email [admin@${DOMAIN:-example.com}]: " INPUT_LE_EMAIL
@@ -153,7 +153,7 @@ log "Installing system packages…"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 apt-get install -y --no-install-recommends \
-  curl ca-certificates gnupg lsb-release rsync ufw \
+  curl ca-certificates gnupg lsb-release rsync ufw ffmpeg \
   nginx certbot python3-certbot-nginx
 
 NODE_MAJOR="$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1 || true)"
@@ -165,12 +165,13 @@ fi
 ok "Node.js $(node -v) available"
 
 # ---------------------------------------------------------------------------
-# yt-dlp fallback resolver
+# yt-dlp resolver (+ ffmpeg for audio)
 # ---------------------------------------------------------------------------
-# The native resolvers handle every request first; yt-dlp is only spawned when
-# one of them fails. Install the self-contained official binary (no Python
-# needed) for the machine's architecture. A missing yt-dlp never blocks the
-# installer — the app simply keeps using the native resolvers.
+# yt-dlp is the Instagram resolver and a fallback for other platforms; ffmpeg
+# (installed above) muxes Instagram's video-only + audio-only streams so saved
+# videos have sound. Install the self-contained official yt-dlp binary (no
+# Python needed) for the machine's architecture. A missing yt-dlp never blocks
+# the installer — every other platform keeps working.
 YT_DLP_BIN="/usr/local/bin/yt-dlp"
 case "$(uname -m)" in
   x86_64|amd64) YT_DLP_ASSET="yt-dlp_linux" ;;
@@ -238,7 +239,8 @@ CONTACT_EMAIL=${CONTACT_EMAIL}
 ADSENSE_CLIENT=${ADSENSE_CLIENT}
 GOOGLE_SITE_VERIFICATION=${GOOGLE_SITE_VERIFICATION}
 YT_DLP_PATH=${YT_DLP_BIN}
-YT_DLP_TIMEOUT_MS=25000
+# Instagram extraction can take 20-45s; keep the app's 60s default.
+YT_DLP_TIMEOUT_MS=60000
 EOF
   if [[ -n "${YT_DLP_COOKIES}" ]]; then
     printf 'YT_DLP_COOKIES=%s\n' "${YT_DLP_COOKIES}"
@@ -254,7 +256,7 @@ log "Creating the systemd service…"
 NODE_BIN="$(command -v node)"
 cat > "${SERVICE_FILE}" <<EOF
 [Unit]
-Description=TokGrab media downloader
+Description=FastMediaDL media downloader
 After=network-online.target
 Wants=network-online.target
 
@@ -267,7 +269,7 @@ EnvironmentFile=${ENV_FILE}
 ExecStart=${NODE_BIN} ${APP_DIR}/server.js
 Restart=always
 RestartSec=3
-SyslogIdentifier=tokgrab
+SyslogIdentifier=fastmediadl
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
@@ -316,7 +318,7 @@ server {
 }
 EOF
 
-ln -sf "${NGINX_SITE}" /etc/nginx/sites-enabled/tokgrab
+ln -sf "${NGINX_SITE}" /etc/nginx/sites-enabled/fastmediadl
 rm -f /etc/nginx/sites-enabled/default
 nginx -t
 systemctl enable --now nginx
@@ -325,20 +327,20 @@ systemctl reload nginx
 # ---------------------------------------------------------------------------
 # Start the app
 # ---------------------------------------------------------------------------
-log "Starting TokGrab…"
+log "Starting FastMediaDL…"
 systemctl daemon-reload
-systemctl enable --now tokgrab
+systemctl enable --now fastmediadl
 sleep 2
 
-if ! systemctl is-active --quiet tokgrab; then
-  journalctl -u tokgrab -n 40 --no-pager || true
-  die "TokGrab failed to start. Check the log above."
+if ! systemctl is-active --quiet fastmediadl; then
+  journalctl -u fastmediadl -n 40 --no-pager || true
+  die "FastMediaDL failed to start. Check the log above."
 fi
 
 if ! curl -fsS "http://127.0.0.1:${APP_PORT}/api/health" >/dev/null; then
-  die "TokGrab is running but the health check failed."
+  die "FastMediaDL is running but the health check failed."
 fi
-ok "TokGrab is healthy on 127.0.0.1:${APP_PORT}"
+ok "FastMediaDL is healthy on 127.0.0.1:${APP_PORT}"
 
 # ---------------------------------------------------------------------------
 # Firewall (before Certbot so HTTP-01 validation can reach Nginx)
@@ -411,10 +413,10 @@ fi
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
-printf '\n%b\n\n' "${GREEN}TokGrab is installed.${NC}"
+printf '\n%b\n\n' "${GREEN}FastMediaDL is installed.${NC}"
 printf "  URL:       %s\n" "${ORIGIN}"
-printf "  Service:   systemctl status tokgrab\n"
-printf "  Logs:      journalctl -u tokgrab -f\n"
+printf "  Service:   systemctl status fastmediadl\n"
+printf "  Logs:      journalctl -u fastmediadl -f\n"
 printf "  Config:    %s\n" "${ENV_FILE}"
 printf "  App files: %s\n\n" "${APP_DIR}"
 
@@ -422,15 +424,15 @@ cat <<'EOF'
 Next steps:
   1. Point your domain's DNS A/AAAA records at this server.
   2. Set ADSENSE_CLIENT and GOOGLE_SITE_VERIFICATION in the config file if needed:
-       sudo nano /etc/tokgrab/tokgrab.env
-       sudo systemctl restart tokgrab
+       sudo nano /etc/fastmediadl/fastmediadl.env
+       sudo systemctl restart fastmediadl
   3. Submit https://your-domain/sitemap.xml in Google Search Console.
   4. Check /robots.txt, /ads.txt and /sitemap.xml in a browser.
   5. Every tool tries its native resolver first and automatically falls back
      to yt-dlp. On a cloud VPS, TikTok/Instagram may still block the server IP.
      If they do, export cookies from a logged-in browser and set:
-       YT_DLP_COOKIES=/etc/tokgrab/cookies.txt
-       sudo systemctl restart tokgrab
+       YT_DLP_COOKIES=/etc/fastmediadl/cookies.txt
+       sudo systemctl restart fastmediadl
      Keep the cookies file at chmod 600 and refresh it when it expires.
 EOF
 

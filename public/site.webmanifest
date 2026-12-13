@@ -1,6 +1,6 @@
 {
-  "name": "TokGrab",
-  "short_name": "TokGrab",
+  "name": "FastMediaDL",
+  "short_name": "FastMediaDL",
   "description": "Free, no-login downloaders for TikTok, Pinterest, Facebook, Threads, Instagram, VK, Vimeo and Dailymotion media.",
   "lang": "en",
   "dir": "ltr",
@@ -15,6 +15,12 @@
       "src": "/favicon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/logo-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
       "purpose": "any"
     }
   ]

@@ -15,7 +15,8 @@ const toastEl = $('#toast');
 const recentWrap = $('#recent');
 const copyBtn = $('#copyBtn');
 
-const RECENT_KEY = 'tokgrab:recent';
+const RECENT_KEY = 'fastmediadl:recent';
+const LEGACY_RECENT_KEY = RECENT_KEY.replace('fastmediadl:', 'tokgrab:');
 const MAX_RECENT = 5;
 
 let currentData = null;
@@ -104,7 +105,11 @@ async function copyText(text) {
 
 function readRecent() {
   try {
-    const value = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]');
+    const value = JSON.parse(
+      localStorage.getItem(RECENT_KEY) ||
+        localStorage.getItem(LEGACY_RECENT_KEY) ||
+        '[]'
+    );
     return Array.isArray(value) ? value.filter((item) => item && item.url) : [];
   } catch {
     return [];

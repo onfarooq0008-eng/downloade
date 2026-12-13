@@ -3,44 +3,44 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Dailymotion Video Downloader – Download DM Videos in HD | TokGrab</title>
+  <title>Dailymotion Video Downloader – Download DM Videos in HD | FastMediaDL</title>
   <meta name="description" content="Download public Dailymotion videos in HD as MP4 without a login. Paste a dailymotion.com or dai.ly link and save the video free — no app needed.">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
-  <meta name="author" content="TokGrab">
+  <meta name="author" content="FastMediaDL">
   <meta name="theme-color" content="#081020">
   <link rel="canonical" href="__SITE_ORIGIN__/dailymotion">
   <meta property="og:type" content="website">
-  <meta property="og:site_name" content="TokGrab">
+  <meta property="og:site_name" content="FastMediaDL">
   <meta property="og:locale" content="en_US">
-  <meta property="og:title" content="Dailymotion Video Downloader – Download DM Videos in HD | TokGrab">
+  <meta property="og:title" content="Dailymotion Video Downloader – Download DM Videos in HD | FastMediaDL">
   <meta property="og:description" content="Paste a public Dailymotion link and save the MP4 in HD. Free, no login and no app.">
   <meta property="og:url" content="__SITE_ORIGIN__/dailymotion">
   <meta property="og:image" content="__SITE_ORIGIN__/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="TokGrab — free TikTok, Pinterest, Facebook, Threads, Instagram, VK, Vimeo and Dailymotion media downloaders">
+  <meta property="og:image:alt" content="FastMediaDL — free TikTok, Pinterest, Facebook, Threads, Instagram, VK, Vimeo and Dailymotion media downloaders">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Dailymotion Video Downloader – Download DM Videos in HD | TokGrab">
+  <meta name="twitter:title" content="Dailymotion Video Downloader – Download DM Videos in HD | FastMediaDL">
   <meta name="twitter:description" content="Paste a public Dailymotion link and save the MP4 in HD. Free, no login and no app.">
   <meta name="twitter:image" content="__SITE_ORIGIN__/og-image.png">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/favicon.svg">
   <link rel="manifest" href="/site.webmanifest">
-  <!-- TOKGRAB_HEAD -->
+  <!-- FASTMEDIADL_HEAD -->
   <link rel="stylesheet" href="/styles.css?v=1.5.0">
   <link rel="stylesheet" href="/dailymotion.css?v=1.5.0">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@type": "WebApplication",
-    "name": "TokGrab Dailymotion Video Downloader",
+    "name": "FastMediaDL Dailymotion Video Downloader",
     "url": "__SITE_ORIGIN__/dailymotion",
     "applicationCategory": "MultimediaApplication",
     "operatingSystem": "Any",
     "browserRequirements": "Requires JavaScript",
     "description": "Download public Dailymotion videos as MP4 in HD without logging in.",
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
-    "publisher": { "@type": "Organization", "name": "TokGrab", "url": "__SITE_ORIGIN__/" }
+    "publisher": { "@type": "Organization", "name": "FastMediaDL", "url": "__SITE_ORIGIN__/" }
   }
   </script>
   <script type="application/ld+json">
@@ -51,7 +51,7 @@
       {
         "@type": "Question",
         "name": "Do I need a Dailymotion account to download a video?",
-        "acceptedAnswer": { "@type": "Answer", "text": "No. TokGrab reads public Dailymotion player metadata and assembles the public video stream, so you can paste a public link without logging in. Private and password-protected videos cannot be fetched." }
+        "acceptedAnswer": { "@type": "Answer", "text": "No. FastMediaDL reads public Dailymotion player metadata and assembles the public video stream, so you can paste a public link without logging in. Private and password-protected videos cannot be fetched." }
       },
       {
         "@type": "Question",
@@ -61,12 +61,12 @@
       {
         "@type": "Question",
         "name": "What quality is the downloaded Dailymotion video?",
-        "acceptedAnswer": { "@type": "Answer", "text": "TokGrab selects the highest-resolution rendition in Dailymotion's HLS manifest, then assembles its MP4 segments into one downloadable file with audio included." }
+        "acceptedAnswer": { "@type": "Answer", "text": "FastMediaDL selects the highest-resolution rendition in Dailymotion's HLS manifest, then assembles its MP4 segments into one downloadable file with audio included." }
       },
       {
         "@type": "Question",
         "name": "Why does the Dailymotion preview take a few seconds?",
-        "acceptedAnswer": { "@type": "Answer", "text": "Dailymotion serves video as many small HLS fragments. TokGrab fetches those fragments from the CDN and streams them as one continuous MP4, so longer videos can take a moment before playback starts." }
+        "acceptedAnswer": { "@type": "Answer", "text": "Dailymotion serves video as many small HLS fragments. FastMediaDL fetches those fragments from the CDN and streams them as one continuous MP4, so longer videos can take a moment before playback starts." }
       },
       {
         "@type": "Question",
@@ -82,12 +82,12 @@
   }
   </script>
 </head>
-<body data-tool="dailymotion" data-endpoint="/api/dailymotion/resolve" data-label="Dailymotion video" data-placeholder="Paste a Dailymotion video link…" data-recent-key="tokgrab:dailymotion:recent" data-type-label="Dailymotion video" data-badge="Public video" data-nickname="Dailymotion creator">
+<body data-tool="dailymotion" data-endpoint="/api/dailymotion/resolve" data-label="Dailymotion video" data-placeholder="Paste a Dailymotion video link…" data-recent-key="fastmediadl:dailymotion:recent" data-type-label="Dailymotion video" data-badge="Public video" data-nickname="Dailymotion creator">
   <div class="bg-glow bg-glow--dm" aria-hidden="true"></div>
   <div class="bg-glow bg-glow--dm-soft" aria-hidden="true"></div>
 
   <header class="nav">
-    <a class="brand" href="/" aria-label="TokGrab home">
+    <a class="brand" href="/" aria-label="FastMediaDL home">
       <span class="brand-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M9 12a4 4 0 1 0 4 4V4a5 5 0 0 0 5 5"/>
@@ -204,7 +204,7 @@
             </button>
           </div>
 
-          <p class="note">Dailymotion serves video as HLS fragments; TokGrab assembles them into one MP4. Longer videos can take a few seconds before the preview starts.</p>
+          <p class="note">Dailymotion serves video as HLS fragments; FastMediaDL assembles them into one MP4. Longer videos can take a few seconds before the preview starts.</p>
         </div>
       </div>
     </section>
@@ -271,7 +271,7 @@
       </div>
       <details>
         <summary>Do I need a Dailymotion account?</summary>
-        <p>No. TokGrab reads public Dailymotion player metadata and the public video stream, so no login or cookie is required. Private and password-protected videos cannot be fetched.</p>
+        <p>No. FastMediaDL reads public Dailymotion player metadata and the public video stream, so no login or cookie is required. Private and password-protected videos cannot be fetched.</p>
       </details>
       <details>
         <summary>Which Dailymotion links work?</summary>
@@ -279,11 +279,11 @@
       </details>
       <details>
         <summary>What quality is the downloaded video?</summary>
-        <p>TokGrab reads Dailymotion's HLS master playlist and picks the highest-resolution rendition, then stitched its MP4 fragments together with the original audio track.</p>
+        <p>FastMediaDL reads Dailymotion's HLS master playlist and picks the highest-resolution rendition, then stitched its MP4 fragments together with the original audio track.</p>
       </details>
       <details>
         <summary>Why does the preview take a few seconds?</summary>
-        <p>Dailymotion stores video as many small HLS fragments. TokGrab fetches those fragments from the CDN and streams them as one continuous MP4, so longer videos take a little longer to start.</p>
+        <p>Dailymotion stores video as many small HLS fragments. FastMediaDL fetches those fragments from the CDN and streams them as one continuous MP4, so longer videos take a little longer to start.</p>
       </details>
       <details>
         <summary>Why do some links fail?</summary>
@@ -299,20 +299,20 @@
         <span class="eyebrow">Free Dailymotion downloader</span>
         <h2>Download Dailymotion videos online in HD</h2>
       </div>
-      <p>TokGrab is a free Dailymotion video downloader that saves public videos as MP4 files without a login. Paste a dailymotion.com, dai.ly or embed link to preview the video and download the best available quality with audio. Dailymotion only exposes HLS streams, so TokGrab assembles the fragments server-side into one continuous file. No account, cookies or browser extension are needed. You can also try the <a href="/">TikTok downloader</a>, <a href="/pinterest">Pinterest downloader</a>, <a href="/facebook">Facebook downloader</a>, <a href="/threads">Threads downloader</a>, <a href="/instagram">Instagram downloader</a>, <a href="/vk">VK downloader</a> or <a href="/vimeo">Vimeo downloader</a>.</p>
+      <p>FastMediaDL is a free Dailymotion video downloader that saves public videos as MP4 files without a login. Paste a dailymotion.com, dai.ly or embed link to preview the video and download the best available quality with audio. Dailymotion only exposes HLS streams, so FastMediaDL assembles the fragments server-side into one continuous file. No account, cookies or browser extension are needed. You can also try the <a href="/">TikTok downloader</a>, <a href="/pinterest">Pinterest downloader</a>, <a href="/facebook">Facebook downloader</a>, <a href="/threads">Threads downloader</a>, <a href="/instagram">Instagram downloader</a>, <a href="/vk">VK downloader</a> or <a href="/vimeo">Vimeo downloader</a>.</p>
     </section>
   </main>
 
   <footer class="footer">
     <div class="footer-inner">
       <div class="footer-brand">
-        <a class="brand brand--small" href="/" aria-label="TokGrab home">
+        <a class="brand brand--small" href="/" aria-label="FastMediaDL home">
           <span class="brand-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 12a4 4 0 1 0 4 4V4a5 5 0 0 0 5 5"/></svg>
           </span>
           <span>Tok<span class="brand-grad">Grab</span></span>
         </a>
-        <p>Free, no-login downloaders for TikTok, Pinterest, Facebook, Threads, Instagram, VK, Vimeo and Dailymotion. For personal, offline use only. TokGrab is not affiliated with any platform.</p>
+        <p>Free, no-login downloaders for TikTok, Pinterest, Facebook, Threads, Instagram, VK, Vimeo and Dailymotion. For personal, offline use only. FastMediaDL is not affiliated with any platform.</p>
       </div>
       <nav class="footer-links" aria-label="Footer">
         <div>
@@ -337,13 +337,13 @@
       </nav>
     </div>
     <div class="footer-bottom">
-      <span>© <span id="year">2026</span> TokGrab. All rights reserved.</span>
+      <span>© <span id="year">2026</span> FastMediaDL. All rights reserved.</span>
       <button type="button" class="footer-link" data-cookie-settings>Cookie settings</button>
     </div>
   </footer>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <!-- TOKGRAB_COOKIE_BANNER -->
+  <!-- FASTMEDIADL_COOKIE_BANNER -->
 
   <script src="/site.js?v=1.5.0" defer></script>
   <script src="/video-tool.js?v=1.5.0" defer></script>

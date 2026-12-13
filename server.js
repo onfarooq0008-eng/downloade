@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * TokGrab — TikTok video downloader (no watermark)
+ * FastMediaDL — TikTok video downloader (no watermark)
  * Zero dependencies. Node 18+.
  *
  * How it works:
@@ -20,18 +20,12 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const { Readable } = require('node:stream');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { createProviderMediaStore } = require('./lib/provider-media-store');
 const {
   ProviderFailure,
   ProviderFailureCategory,
 } = require('./lib/provider-errors');
-const {
-  parseProviderOrder,
-  runProviderChain,
-  ProviderChainFailure,
-  defaultHasUsableMedia,
-} = require('./lib/providers/fallback');
 const { createCobaltProvider } = require('./lib/providers/cobalt');
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -98,7 +92,7 @@ const GOOGLE_SITE_VERIFICATION = String(
   process.env.GOOGLE_SITE_VERIFICATION || ''
 ).trim();
 const CONTACT_EMAIL = String(
-  process.env.CONTACT_EMAIL || 'support@tokgrab.example'
+  process.env.CONTACT_EMAIL || 'support@fastmediadl.example'
 ).trim();
 
 const DESKTOP_UA =
@@ -138,9 +132,62 @@ const YT_DLP_PATH = (() => {
   return 'yt-dlp';
 })();
 const YT_DLP_COOKIES = String(process.env.YT_DLP_COOKIES || '').trim();
+// Debug switch: ignore sound-bearing progressive streams and always take
+// the best video + audio through ffmpeg. Not needed in normal operation.
+const YT_DLP_FORCE_MERGE = envFlag(process.env.YT_DLP_FORCE_MERGE);
+
+// yt-dlp hands merged video+audio to ffmpeg. Instagram (and other DASH
+// sources) usually expose video-only and audio-only streams, so a merger is
+// what makes downloads play with sound.
+const FFMPEG_PATH = (() => {
+  const explicit = String(process.env.FFMPEG_PATH || '').trim();
+  if (explicit) return explicit;
+  const bundled = path.join(
+    __dirname,
+    'tools',
+    process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
+  );
+  try {
+    if (fs.existsSync(bundled)) return bundled;
+  } catch {
+    /* fall through to PATH */
+  }
+  return 'ffmpeg';
+})();
+const FFMPEG_AVAILABLE = (() => {
+  try {
+    const probe = spawnSync(FFMPEG_PATH, ['-version'], {
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 5000,
+    });
+    return probe.status === 0;
+  } catch {
+    return false;
+  }
+})();
+const YT_DLP_TEMP_DIR = (() => {
+  const explicit = String(process.env.YT_DLP_TEMP_DIR || '').trim();
+  if (explicit) return explicit;
+  try {
+    return require('node:os').tmpdir();
+  } catch {
+    return '/tmp';
+  }
+})();
+// Merged Instagram files are scratch data only: they are streamed and
+// deleted immediately. This sweeper removes anything a crash or a killed
+// process left behind. In Docker, /tmp is a tmpfs, so they never touch disk.
+const MERGE_TEMP_PREFIX = 'fastmediadl-merge-';
+// Old releases used this prefix; keep sweeping it so upgrades stay clean.
+const MERGE_TEMP_PREFIXES = [MERGE_TEMP_PREFIX, 'tokgrab-merge-'];
+const MERGE_TEMP_MAX_AGE_MS = boundedEnvNumber('MERGE_TEMP_MAX_AGE_MS', 120000, 30000, 3600000);
+// Instagram extraction is intermittently slow (20–45s observed). A 25s cap
+// turned legitimate requests into 502s, so allow up to a minute by default;
+// results are cached for RESOLVE_CACHE_TTL_MS (120s).
 const YT_DLP_TIMEOUT_MS = Math.min(
-  Math.max(Number(process.env.YT_DLP_TIMEOUT_MS) || 25_000, 5_000),
-  120_000
+  Math.max(Number(process.env.YT_DLP_TIMEOUT_MS) || 60_000, 5_000),
+  180_000
 );
 // yt-dlp is only a Threads fallback (page scraping runs first), so it gets a
 // tighter budget than the general YT_DLP_TIMEOUT_MS by default.
@@ -405,23 +452,23 @@ const SEO_PAGES = {
   },
   '/about': {
     keywords:
-      'tokgrab, about tokgrab, no login media downloader, free social media downloader',
+      'fastmediadl, about fastmediadl, no login media downloader, free social media downloader',
     breadcrumb: 'About',
   },
   '/contact': {
-    keywords: 'contact tokgrab, tokgrab support, copyright contact',
+    keywords: 'contact fastmediadl, fastmediadl support, copyright contact',
     breadcrumb: 'Contact',
   },
   '/privacy': {
-    keywords: 'tokgrab privacy policy, cookie policy, data protection',
+    keywords: 'fastmediadl privacy policy, cookie policy, data protection',
     breadcrumb: 'Privacy Policy',
   },
   '/terms': {
-    keywords: 'tokgrab terms of use, terms and conditions',
+    keywords: 'fastmediadl terms of use, terms and conditions',
     breadcrumb: 'Terms of Use',
   },
   '/dmca': {
-    keywords: 'tokgrab dmca, copyright policy, takedown notice',
+    keywords: 'fastmediadl dmca, copyright policy, takedown notice',
     breadcrumb: 'DMCA & Copyright Policy',
   },
 };
@@ -454,8 +501,8 @@ function buildHeadExtras(req, requestUrl) {
   }
 
   parts.push(
-    '<meta name="application-name" content="TokGrab">',
-    '<meta name="apple-mobile-web-app-title" content="TokGrab">',
+    '<meta name="application-name" content="FastMediaDL">',
+    '<meta name="apple-mobile-web-app-title" content="FastMediaDL">',
     '<meta name="color-scheme" content="dark light">',
     '<meta name="format-detection" content="telephone=no">',
     `<link rel="alternate" hreflang="en" href="${escapeHtml(origin + pathname)}">`,
@@ -463,14 +510,16 @@ function buildHeadExtras(req, requestUrl) {
     `<link rel="sitemap" type="application/xml" href="${escapeHtml(origin + '/sitemap.xml')}">`,
     '<meta property="og:image:type" content="image/png">',
     `<meta property="og:image:secure_url" content="${escapeHtml(origin + '/og-image.png')}">`,
-    '<meta name="twitter:image:alt" content="TokGrab — free TikTok, Pinterest, Facebook, Threads, Instagram, VK, Vimeo and Dailymotion media downloaders">',
+    '<meta name="twitter:image:alt" content="FastMediaDL — free TikTok, Pinterest, Facebook, Threads, Instagram, VK, Vimeo and Dailymotion media downloaders">',
     '<link rel="apple-touch-icon" sizes="512x512" href="/logo-512.png">',
     '<link rel="icon" type="image/png" sizes="512x512" href="/logo-512.png">',
     jsonLdScript({
       '@context': 'https://schema.org',
       '@type': 'Organization',
       '@id': `${origin}/#organization`,
-      name: 'TokGrab',
+      name: 'FastMediaDL',
+      alternateName: 'Fast Media DL',
+      slogan: 'Fast, free social media downloader',
       url: `${origin}/`,
       logo: `${origin}/logo-512.png`,
       description:
@@ -491,7 +540,8 @@ function buildHeadExtras(req, requestUrl) {
         '@context': 'https://schema.org',
         '@type': 'WebSite',
         '@id': `${origin}/#website`,
-        name: 'TokGrab',
+        name: 'FastMediaDL',
+        alternateName: 'Fast Media DL',
         url: `${origin}/`,
         description:
           'Free, no-login downloaders for TikTok, Pinterest, Facebook, Threads, Instagram, VK, Vimeo and Dailymotion media.',
@@ -552,7 +602,7 @@ function buildCookieBanner() {
   return (
     '<div class="cookie-banner" id="cookieBanner" role="dialog" ' +
     'aria-live="polite" aria-label="Cookie and advertising notice" hidden>\n' +
-    '  <p>TokGrab stores your recent links on your device. When ads are ' +
+    '  <p>FastMediaDL stores your recent links on your device. When ads are ' +
     'enabled, Google and its partners may use cookies to personalise ads. ' +
     'Read our <a href="/privacy">Privacy Policy</a>.</p>\n' +
     '  <div class="cookie-actions">\n' +
@@ -567,8 +617,8 @@ function injectSiteHtml(html, req, requestUrl) {
   return String(html)
     .replaceAll('__SITE_ORIGIN__', requestOrigin(req))
     .replaceAll('__CONTACT_EMAIL__', escapeHtml(CONTACT_EMAIL))
-    .replace('<!-- TOKGRAB_HEAD -->', buildHeadExtras(req, requestUrl))
-    .replace('<!-- TOKGRAB_COOKIE_BANNER -->', buildCookieBanner());
+    .replace('<!-- FASTMEDIADL_HEAD -->', buildHeadExtras(req, requestUrl))
+    .replace('<!-- FASTMEDIADL_COOKIE_BANNER -->', buildCookieBanner());
 }
 
 const COMPRESSIBLE_TYPES = new Set([
@@ -674,14 +724,14 @@ function buildSitemap(origin) {
     '/dailymotion',
   ]);
   const imageTitles = {
-    '/': 'TokGrab TikTok video downloader',
-    '/pinterest': 'TokGrab Pinterest video and image downloader',
-    '/facebook': 'TokGrab Facebook video and reel downloader',
-    '/threads': 'TokGrab Threads video and photo downloader',
-    '/instagram': 'TokGrab Instagram reel, video and photo downloader',
-    '/vk': 'TokGrab VK video downloader',
-    '/vimeo': 'TokGrab Vimeo video downloader',
-    '/dailymotion': 'TokGrab Dailymotion video downloader',
+    '/': 'FastMediaDL TikTok video downloader',
+    '/pinterest': 'FastMediaDL Pinterest video and image downloader',
+    '/facebook': 'FastMediaDL Facebook video and reel downloader',
+    '/threads': 'FastMediaDL Threads video and photo downloader',
+    '/instagram': 'FastMediaDL Instagram reel, video and photo downloader',
+    '/vk': 'FastMediaDL VK video downloader',
+    '/vimeo': 'FastMediaDL Vimeo video downloader',
+    '/dailymotion': 'FastMediaDL Dailymotion video downloader',
   };
   const escapeXml = (value) =>
     String(value)
@@ -851,9 +901,7 @@ const PROVIDER_TIMEOUT_MS = boundedEnvNumber('PROVIDER_TIMEOUT_MS', 45000, 5000,
 // Cobalt is inert until COBALT_API_URL is set, so existing deployments keep
 // the exact previous behaviour (direct -> snapsave -> generic -> yt-dlp).
 // The order is operator-configurable.
-const INSTAGRAM_PROVIDER_TIMEOUT_MS = boundedEnvNumber('INSTAGRAM_PROVIDER_TIMEOUT_MS', 10000, 3000, 120000);
-const INSTAGRAM_PROVIDER_ORDER = parseProviderOrder(process.env.INSTAGRAM_PROVIDER_ORDER);
-const INSTAGRAM_MAX_CONCURRENT_RESOLVES = boundedEnvNumber('INSTAGRAM_MAX_CONCURRENT_RESOLVES', 5, 1, 20);
+const COBALT_TIMEOUT_MS = boundedEnvNumber('COBALT_TIMEOUT_MS', 10000, 3000, 120000);
 
 function providerEnvDisabled(name) {
   const raw = String(process.env[name] || '').trim().toLowerCase();
@@ -1681,6 +1729,57 @@ function isDirectYtDlpFormat(format) {
   return ['mp4', 'webm', 'mov', 'm4v'].includes(ext);
 }
 
+function formatHasAudio(format) {
+  if (!format || typeof format !== 'object') return false;
+  const acodec = format.acodec;
+  const vcodec = format.vcodec;
+  const acodecText = String(acodec == null ? '' : acodec).toLowerCase();
+  const vcodecText = String(vcodec == null ? '' : vcodec).toLowerCase();
+  // Explicit audio codec: this stream carries sound.
+  if (acodecText && acodecText !== 'none') return true;
+  // Instagram's progressive format sometimes omits codec metadata entirely
+  // (yt-dlp reports "unknown"). Those files are muxed, so treat a format with
+  // no codec information at all as having audio; DASH video-only streams
+  // always report `acodec: "none"` explicitly.
+  if (!acodecText && !vcodecText) return true;
+  return false;
+}
+
+/** Best direct format that already contains both video and audio. */
+function pickCombinedVideoFormat(info) {
+  if (!info || typeof info !== 'object') return null;
+  const candidates = [];
+  if (isDirectYtDlpFormat(info) && formatHasAudio(info)) {
+    candidates.push({ format: info, topLevel: true });
+  }
+  for (const format of Array.isArray(info.formats) ? info.formats : []) {
+    if (isDirectYtDlpFormat(format) && formatHasAudio(format)) {
+      candidates.push({ format, topLevel: false });
+    }
+  }
+  candidates.sort(
+    (a, b) =>
+      ytDlpFormatRank(b.format, b.topLevel) -
+      ytDlpFormatRank(a.format, a.topLevel)
+  );
+  return candidates.length ? candidates[0] : null;
+}
+
+/** Best direct format that is explicitly video-only (no audio stream). */
+function pickSilentVideoFormat(info) {
+  if (!info || typeof info !== 'object') return null;
+  const candidates = (Array.isArray(info.formats) ? info.formats : []).filter(
+    (format) =>
+      isDirectYtDlpFormat(format) &&
+      String(format.acodec == null ? '' : format.acodec).toLowerCase() === 'none' &&
+      String(format.vcodec == null ? '' : format.vcodec).toLowerCase() !== 'none'
+  );
+  candidates.sort(
+    (a, b) => ytDlpFormatRank(b, false) - ytDlpFormatRank(a, false)
+  );
+  return candidates.length ? { format: candidates[0], topLevel: false } : null;
+}
+
 function ytDlpCodecRank(format) {
   const codec = String(format.vcodec || '').toLowerCase();
   if (/^(avc|h264)/.test(codec)) return 5000;
@@ -1826,7 +1925,9 @@ function pickYtDlpThumbnail(info) {
   return allowed.length ? allowed[0].url : null;
 }
 
-function mapYtDlpInfo(info, source, inputUrl) {
+function mapYtDlpInfo(info, source, inputUrl, options = {}) {
+  const ffmpegAvailable =
+    typeof options.ffmpegAvailable === 'boolean' ? options.ffmpegAvailable : FFMPEG_AVAILABLE;
   const media =
     info &&
     info._type === 'playlist' &&
@@ -1836,8 +1937,27 @@ function mapYtDlpInfo(info, source, inputUrl) {
         info.entries[0]
       : info;
 
-  const videoFormat = pickYtDlpVideoFormat(media);
-  if (!videoFormat) return null;
+  // Prefer a stream that already carries sound so it can be served directly.
+  // Only when the source has none do we take the best video-only stream and
+  // merge it with the audio stream through ffmpeg.
+  const forceMerge =
+    typeof options.forceMerge === 'boolean' ? options.forceMerge : YT_DLP_FORCE_MERGE;
+  let videoFormat = forceMerge ? pickSilentVideoFormat(media) : pickCombinedVideoFormat(media);
+  // A combined candidate always has audio; a forced silent pick does not.
+  let muxedSource = Boolean(videoFormat) && formatHasAudio(videoFormat.format);
+  if (!videoFormat) {
+    videoFormat = pickYtDlpVideoFormat(media);
+    if (!videoFormat) return null;
+    muxedSource = formatHasAudio(videoFormat.format);
+  }
+  // No ffmpeg: a direct muxed stream is the only way to keep sound.
+  if (!muxedSource && !ffmpegAvailable) {
+    const combined = pickCombinedVideoFormat(media);
+    if (combined) {
+      videoFormat = combined;
+      muxedSource = true;
+    }
+  }
 
   const id = String(media.id || '');
   const rawUsername = String(
@@ -1860,16 +1980,25 @@ function mapYtDlpInfo(info, source, inputUrl) {
   const coverUrl = pickYtDlpThumbnail(media);
   const sourceUrl = media.webpage_url || inputUrl;
 
-  const videoExt = String(
-    videoFormat.format.ext || extensionFromUrl(videoFormat.format.url, '.mp4')
-  )
-    .toLowerCase()
-    .replace(/^\./, '');
-  const videoName = `${base}.${videoExt || 'mp4'}`;
+  // Instagram/DASH sources expose video-only + audio-only streams; merge
+  // them through yt-dlp's ffmpeg pass so the saved video has sound.
+  const needsMerge =
+    !muxedSource && ffmpegAvailable && Boolean(audioFormat);
+  const mergedExt = needsMerge
+    ? 'mp4'
+    : String(
+        videoFormat.format.ext || extensionFromUrl(videoFormat.format.url, '.mp4')
+      )
+        .toLowerCase()
+        .replace(/^\./, '');
+  const videoExt = mergedExt || 'mp4';
+  const videoName = `${base}.${videoExt}`;
   const videoToken = storeYtDlpMedia({
     inputUrl: sourceUrl,
     formatId: String(videoFormat.format.format_id || ''),
-    ext: videoExt || 'mp4',
+    audioFormatId: needsMerge ? String(audioFormat.format_id || '') : '',
+    needsMerge,
+    ext: videoExt,
     filename: videoName,
   });
 
@@ -1925,6 +2054,7 @@ function mapYtDlpInfo(info, source, inputUrl) {
       download:
         `/api/ytdlp/media?t=${videoToken}&dl=1&fn=` +
         encodeURIComponent(videoName),
+      hasAudio: muxedSource || needsMerge,
     },
     audio,
     images: [],
@@ -3041,7 +3171,7 @@ const cobaltDepsBase = {
   fetchFn: fetch,
   apiUrl: COBALT_API_URL,
   apiKey: COBALT_API_KEY,
-  timeoutMs: INSTAGRAM_PROVIDER_TIMEOUT_MS,
+  timeoutMs: COBALT_TIMEOUT_MS,
   videoQuality: COBALT_VIDEO_QUALITY,
   alwaysProxy: COBALT_ALWAYS_PROXY,
   isAllowedMediaHost,
@@ -3059,7 +3189,7 @@ const cobaltProvider = createCobaltProvider({
 
 // Platforms Cobalt actually supports (verified against upstream
 // service-config.js). Threads has NO Cobalt service upstream, and VK's
-// colon-style URL shapes do not match TokGrab's canonical VK links, so
+// colon-style URL shapes do not match FastMediaDL's canonical VK links, so
 // both are deliberately excluded — their existing chains are unchanged.
 const COBALT_PLATFORMS = new Set([
   'instagram',
@@ -3096,9 +3226,7 @@ async function resolveViaCobalt(url, platform = 'instagram') {
     );
   }
   try {
-    return await withInstagramProviderSlot('cobalt', 'cobalt', () =>
-      cobaltProviderForPlatform(platform).resolve(url)
-    );
+    return await withCobaltSlot(() => cobaltProviderForPlatform(platform).resolve(url));
   } catch (error) {
     if (error && error.noRetry) {
       cobaltCooldownUntil = Date.now() + 60000;
@@ -3127,6 +3255,15 @@ async function resolveViaCobalt(url, platform = 'instagram') {
  * with usable media, or null so the caller's existing chain continues.
  * Never throws.
  */
+function hasDownloadableMedia(data) {
+  if (!data || typeof data !== 'object') return false;
+  if (data.video && (data.video.url || data.video.download)) return true;
+  return (
+    Array.isArray(data.images) &&
+    data.images.some((item) => item && (item.url || item.download))
+  );
+}
+
 async function tryCobaltFallback(url, platform) {
   if (!COBALT_CONFIGURED || !COBALT_PLATFORMS.has(platform)) return null;
   const started = Date.now();
@@ -3140,7 +3277,7 @@ async function tryCobaltFallback(url, platform) {
   };
   try {
     const data = await resolveViaCobalt(url, platform);
-    if (!defaultHasUsableMedia(data)) {
+    if (!hasDownloadableMedia(data)) {
       logAttempt('failed', ProviderFailureCategory.INVALID_RESPONSE);
       return null;
     }
@@ -3152,71 +3289,26 @@ async function tryCobaltFallback(url, platform) {
   }
 }
 
-let instagramProviderInFlight = 0;
 // After an auth/config failure, skip Cobalt briefly instead of paying a
 // doomed round trip on every request.
 let cobaltCooldownUntil = 0;
-const instagramDirectErrors = new Map();
 
-async function withInstagramProviderSlot(service, name, fn) {
-  if (instagramProviderInFlight >= INSTAGRAM_MAX_CONCURRENT_RESOLVES) {
+async function withCobaltSlot(fn) {
+  if (!acquireServiceSlot('cobalt')) {
     throw new ProviderFailure(
       ProviderFailureCategory.RATE_LIMITED,
-      `${name} concurrency limit reached`,
-      { provider: name }
+      'cobalt is busy',
+      { provider: 'cobalt' }
     );
   }
-  if (!acquireServiceSlot(service)) {
-    throw new ProviderFailure(ProviderFailureCategory.RATE_LIMITED, `${name} is busy`, {
-      provider: name,
-    });
-  }
-  instagramProviderInFlight += 1;
   try {
     return await fn();
   } finally {
-    instagramProviderInFlight -= 1;
-    releaseServiceSlot(service);
+    releaseServiceSlot('cobalt');
   }
 }
 
-function instagramProviderIsConfigured(name) {
-  if (name === 'cobalt') return COBALT_CONFIGURED;
-  if (name === 'generic') return Boolean(genericApiTemplate('instagram'));
-  return true;
-}
-
-const instagramProviders = {
-  cobalt: {
-    name: 'cobalt',
-    resolve: (url) => resolveViaCobalt(url, 'instagram'),
-  },
-  direct: {
-    name: 'direct',
-    resolve: async (url) => {
-      try {
-        return await resolveInstagramDirect(url);
-      } catch (error) {
-        instagramDirectErrors.set(url, error);
-        throw error;
-      }
-    },
-  },
-  snapsave: {
-    name: 'snapsave',
-    resolve: (url) => resolveViaSnapSave(url, 'instagram'),
-  },
-  generic: {
-    name: 'generic',
-    resolve: (url) => resolveViaGenericApi(url, 'instagram'),
-  },
-  ytdlp: {
-    name: 'ytdlp',
-    resolve: (url) => resolveViaYtDlp('instagram', url),
-  },
-};
-
-/* ---- Instagram provider metrics + health ---------------------------- */
+/* ---- Provider metrics + health (Cobalt fallbacks) ------------------- */
 const instagramProviderStats = {};
 const providerHealthSlots = {
   cobalt: { value: null, at: 0, promise: null },
@@ -3936,29 +4028,6 @@ async function resolveViaVkAdapters(normalizedUrl) {
 // Instagram oEmbed is metadata-only and frequently blocked for datacenter
 // IPs, so it is used solely to fill a missing title/author and never gates
 // the download result.
-async function fetchInstagramOEmbedTitle(normalizedUrl) {
-  try {
-    const endpoint =
-      'https://www.instagram.com/api/v1/oembed/?url=' + encodeURIComponent(normalizedUrl);
-    const res = await fetch(endpoint, {
-      headers: { 'user-agent': DESKTOP_UA, accept: 'application/json' },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) return null;
-    const json = await res.json();
-    return {
-      title: typeof json.title === 'string' ? json.title : '',
-      author: typeof json.author_name === 'string' ? json.author_name : '',
-    };
-  } catch {
-    return null;
-  }
-}
-
-/* ------------------------------------------------------------------ */
-/* Pinterest resolving                                                */
-/* ------------------------------------------------------------------ */
-
 const PINTEREST_HOSTS = [
   'pinterest.com',
   'pinterest.co.uk',
@@ -5694,15 +5763,6 @@ async function resolveThreadsDirect(inputUrl) {
 
 const INSTAGRAM_HOSTS = ['instagram.com', 'instagr.am'];
 
-// Instagram's public embed page exposes the media JSON to mobile browsers and
-// link-preview crawlers without cookies. A desktop browser user agent gets a
-// JavaScript shell instead.
-const INSTAGRAM_CRAWLER_UAS = [
-  MOBILE_UA,
-  ...CRAWLER_UAS,
-  'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
-];
-
 function isInstagramHost(hostname) {
   const host = String(hostname || '').toLowerCase();
   return INSTAGRAM_HOSTS.some(
@@ -5914,150 +5974,12 @@ function mapInstagramMedia(media, code, kind, finalUrl) {
   };
 }
 
-async function fetchInstagramPage(url, userAgent) {
-  const res = await fetch(url, {
-    redirect: 'follow',
-    headers: {
-      'user-agent': userAgent,
-      accept:
-        'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-      'accept-language': 'en-US,en;q=0.9',
-      'sec-fetch-dest': 'iframe',
-      'sec-fetch-mode': 'navigate',
-      'sec-fetch-site': 'same-origin',
-      'upgrade-insecure-requests': '1',
-    },
-    signal: AbortSignal.timeout(10000),
-  });
-  const html = await res.text();
-  return { html, finalUrl: res.url || String(url), status: res.status };
-}
-
-async function fetchInstagramEmbed(code, kind, userAgent) {
-  return fetchInstagramPage(
-    `https://www.instagram.com/${kind}/${code}/embed/captioned/`,
-    userAgent
-  );
-}
-
-// Instagram serves a login/checkpoint shell to flagged datacenter IPs instead
-// of the public embed JSON. Detect that so the UI can explain the real cause.
-// Pages that contain the media JSON are never treated as blocked: normal
-// embeds also link to /accounts/login/ in their markup.
 function isInstagramBlockedPage(status, html) {
   if (status === 401 || status === 403 || status === 429) return true;
   const text = String(html || '');
   if (/contextJSON|shortcode_media/i.test(text)) return false;
   return /accounts\/login|checkpoint|login_required|Please wait a few minutes|We restrict certain activity/i.test(
     text
-  );
-}
-
-async function resolveInstagramDirect(inputUrl) {
-  const input = new URL(inputUrl);
-  let kind = instagramEmbedKind(input.pathname);
-  let code = extractInstagramCode(input.href);
-
-  // Instagram share links do not contain the shortcode; follow the redirect.
-  if (!code && /\/share\//i.test(input.pathname)) {
-    let sharePage = null;
-    for (const userAgent of [MOBILE_UA, DESKTOP_UA, ...CRAWLER_UAS]) {
-      try {
-        sharePage = await fetchInstagramPage(inputUrl, userAgent);
-      } catch {
-        continue;
-      }
-      code = extractInstagramCode(sharePage.finalUrl);
-      if (code) {
-        kind = instagramEmbedKind(sharePage.finalUrl);
-        break;
-      }
-    }
-  }
-
-  if (!code) {
-    throw new ApiError(
-      404,
-      'This Instagram post was not found. Open the post and copy its full /p/, /reel/ or /tv/ link.'
-    );
-  }
-
-  let lastHtml = '';
-  let blocked = false;
-  const kinds = [kind, ...['p', 'reel', 'tv'].filter((item) => item !== kind)];
-  for (const attemptKind of kinds) {
-    for (const userAgent of INSTAGRAM_CRAWLER_UAS) {
-      let page = null;
-      try {
-        page = await fetchInstagramEmbed(code, attemptKind, userAgent);
-      } catch {
-        continue;
-      }
-      if (page.status >= 400) {
-        if (isInstagramBlockedPage(page.status, page.html)) blocked = true;
-        console.warn(
-          '[instagram-resolve] embed returned',
-          page.status,
-          'for',
-          attemptKind
-        );
-        continue;
-      }
-      if (isInstagramBlockedPage(page.status, page.html)) blocked = true;
-      lastHtml = page.html;
-      const media = parseInstagramEmbed(page.html, code);
-      if (!media) continue;
-
-      const children = media.edge_sidecar_to_children?.edges || [];
-      const hasVideo = Boolean(pickInstagramVideo(media));
-      const hasImage = Boolean(pickInstagramImage(media));
-      const carouselHasMedia = children.some((edge) => {
-        const node = edge && edge.node;
-        return (
-          node &&
-          (pickInstagramVideo(node) || (!node.is_video && pickInstagramImage(node)))
-        );
-      });
-
-      if (media.is_video && !hasVideo && children.length === 0) {
-        throw new ApiError(
-          502,
-          'This Instagram video is not exposed as a downloadable MP4 without a login.'
-        );
-      }
-      if (!hasVideo && !hasImage && !carouselHasMedia) {
-        continue;
-      }
-      return mapInstagramMedia(media, code, attemptKind, page.finalUrl);
-    }
-  }
-
-  // A genuine "not found" embed can still contain a login link in the shell,
-  // so check for it before treating the response as an IP block.
-  if (
-    /Page Not Found|Sorry, this page isn't available|"contextJSON":null/i.test(
-      lastHtml
-    )
-  ) {
-    throw new ApiError(
-      404,
-      'This Instagram post is unavailable, private, or requires a login.'
-    );
-  }
-
-  if (blocked) {
-    console.warn(
-      '[instagram-resolve] Instagram blocked this server IP and yt-dlp also failed.'
-    );
-    throw new ApiError(
-      503,
-      'Instagram is blocking requests from this server right now. Please try again later.'
-    );
-  }
-
-  throw new ApiError(
-    502,
-    'Could not read this Instagram post. It may be private, deleted, or require login.'
   );
 }
 
@@ -7382,78 +7304,34 @@ async function resolveFacebookMedia(info) {
 }
 
 async function resolveInstagramMedia(info) {
-  const normalizedUrl = info.normalizedUrl;
-  instagramDirectErrors.delete(normalizedUrl);
-  let data;
+  // Instagram is resolved by yt-dlp only. Every other path (direct embed,
+  // SnapSave, generic API, Cobalt) was measured failing against Instagram's
+  // current login wall / IP blocks, and each attempt only added tens of
+  // seconds before yt-dlp ran. yt-dlp returns video-only + audio-only
+  // streams, which are merged through ffmpeg at download time (see
+  // mapYtDlpInfo / handleYtDlpMedia), so the saved file has sound.
+  // Opportunistic scratch cleanup: any merge file left by a crash is removed
+  // within a couple of minutes of the next resolve/page refresh.
+  maybePruneMergedTempFiles();
+  const started = Date.now();
   try {
-    const result = await runProviderChain(
-      INSTAGRAM_PROVIDER_ORDER,
-      instagramProviders,
-      normalizedUrl,
-      {
-        isConfigured: instagramProviderIsConfigured,
-        logger: (attempt) => {
-          recordInstagramProviderAttempt(attempt);
-          console.log(
-            `[instagram-resolve] provider=${attempt.provider} status=${attempt.status}` +
-              ` durationMs=${attempt.durationMs}` +
-              (attempt.category ? ` reason=${attempt.category}` : '')
-          );
-        },
-      }
+    const data = await resolveViaYtDlp('instagram', info.normalizedUrl);
+    console.log(
+      `[instagram-resolve] provider=ytdlp status=success durationMs=${Date.now() - started}` +
+        ` audio=${data.video && data.video.hasAudio ? 'yes' : 'no'}`
     );
-    data = result.data;
+    return data;
   } catch (error) {
-    if (!(error instanceof ProviderChainFailure)) throw error;
-    const directError = instagramDirectErrors.get(normalizedUrl) || null;
-    instagramDirectErrors.delete(normalizedUrl);
-    // A provider's definitive private/removed/login verdict ends the chain;
-    // surface it cleanly instead of the generic failure text.
-    const terminal = error.terminalFailure;
-    if (terminal && terminal.category === ProviderFailureCategory.PRIVATE_CONTENT) {
-      throw new ApiError(
-        403,
-        'This Instagram post is private and cannot be downloaded.',
-        'UNAVAILABLE'
-      );
-    }
-    if (terminal && terminal.category === ProviderFailureCategory.LOGIN_REQUIRED) {
-      throw new ApiError(
-        403,
-        'This Instagram post requires a login and cannot be downloaded anonymously.',
-        'UNAVAILABLE'
-      );
-    }
-    if (terminal && terminal.category === ProviderFailureCategory.CONTENT_REMOVED) {
-      throw new ApiError(
-        404,
-        'This Instagram post was not found. It may have been deleted.',
-        'UNAVAILABLE'
-      );
-    }
-    // Otherwise preserve the previous behaviour exactly: the direct
-    // resolver's message/status (e.g. Instagram IP block) wins.
-    const message =
-      directError && directError.status
-        ? directError.message
-        : 'Could not read this post. It may be private, deleted, or require login.';
+    console.warn(
+      `[instagram-resolve] provider=ytdlp status=failed durationMs=${Date.now() - started}:`,
+      String((error && error.message) || '').slice(0, 200)
+    );
     throw new ApiError(
-      directError && directError.status ? directError.status : 502,
-      message,
-      directError && directError.status === 404 ? 'UNAVAILABLE' : 'NO_MEDIA'
+      502,
+      'Could not read this Instagram post. It may be private, deleted, or require login.',
+      'NO_MEDIA'
     );
   }
-  // oEmbed only fills empty metadata; it never gates the download.
-  if (!data.title) {
-    const oembed = await fetchInstagramOEmbedTitle(normalizedUrl);
-    if (oembed) {
-      if (oembed.title) data.title = oembed.title;
-      if (oembed.author && (!data.author || !data.author.nickname || data.author.nickname === 'Instagram user')) {
-        data.author = { ...(data.author || {}), nickname: oembed.author };
-      }
-    }
-  }
-  return data;
 }
 
 async function resolvePinterestMedia(info) {
@@ -8448,6 +8326,13 @@ async function handleYtDlpMedia(req, res, requestUrl) {
     throw new ApiError(503, 'yt-dlp is not available on this server.');
   }
 
+  // Merged (video-only + audio) downloads cannot be muxed reliably to
+  // stdout: yt-dlp falls back to MPEG-TS in pipe mode and can lose the audio
+  // track. Mux to a real temp MP4 and stream that instead.
+  if (entry.needsMerge && entry.audioFormatId) {
+    return handleYtDlpMergedMedia(req, res, requestUrl, entry);
+  }
+
   const ext = String(entry.ext || 'mp4')
     .toLowerCase()
     .replace(/^\./, '');
@@ -8607,6 +8492,266 @@ async function handleYtDlpMedia(req, res, requestUrl) {
     cleanup();
     res.destroy();
   });
+}
+
+/*
+ * Muxed download path: yt-dlp downloads the chosen video-only + audio-only
+ * streams and has ffmpeg merge them into a temp MP4, which is then streamed
+ * to the client from disk (never buffered in RAM) and deleted afterwards.
+ * Range requests are supported on the finished file.
+ */
+async function handleYtDlpMergedMedia(req, res, requestUrl, entry) {
+  if (ytDlpStreams >= YT_DLP_MAX_STREAMS) {
+    throw new ApiError(503, 'Too many media streams are active. Try again in a moment.');
+  }
+  ytDlpStreams += 1;
+
+  const download = requestUrl.searchParams.get('dl') === '1';
+  const requestedName = String(
+    requestUrl.searchParams.get('fn') || entry.filename || 'video.mp4'
+  );
+  const tempFile = path.join(
+    YT_DLP_TEMP_DIR,
+    `${MERGE_TEMP_PREFIX}${crypto.randomBytes(9).toString('hex')}.mp4`
+  );
+  let child = null;
+  let finished = false;
+  let clientGone = false;
+  let timer;
+
+  const cleanup = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    ytDlpStreams = Math.max(0, ytDlpStreams - 1);
+    // Remove the merged file and any yt-dlp leftovers (`.f<id>.mp4`, `.part`)
+    // sharing its random basename. On Windows an open read handle can briefly
+    // block the delete, so retry once after the stream closes.
+    const removeArtifacts = () => {
+      const base = path.basename(tempFile);
+      fsp
+        .readdir(YT_DLP_TEMP_DIR)
+        .then((names) =>
+          Promise.all(
+            names
+              .filter((name) => name.startsWith(base))
+              .map((name) => fsp.unlink(path.join(YT_DLP_TEMP_DIR, name)).catch(() => {}))
+          )
+        )
+        .catch(() => {});
+    };
+    removeArtifacts();
+    setTimeout(removeArtifacts, 1500).unref();
+  };
+  const kill = () => {
+    try {
+      if (child) child.kill();
+    } catch {
+      /* already gone */
+    }
+  };
+
+  res.once('close', () => {
+    clientGone = true;
+    kill();
+  });
+
+  try {
+    await fsp.mkdir(YT_DLP_TEMP_DIR, { recursive: true });
+  } catch {
+    cleanup();
+    throw new ApiError(502, 'Could not prepare a temporary download folder.');
+  }
+
+  const args = [
+    '--ignore-config',
+    '--no-playlist',
+    '--no-warnings',
+    '--no-progress',
+    '--no-colors',
+    '--no-cache-dir',
+    '--socket-timeout',
+    '15',
+    '--retries',
+    '1',
+    '--extractor-retries',
+    '1',
+    '--merge-output-format',
+    'mp4',
+    // ffmpeg's scratch files go to the writable temp dir, not the image.
+    '--paths',
+    `temp:${YT_DLP_TEMP_DIR}`,
+  ];
+  if (FFMPEG_PATH && FFMPEG_PATH !== 'ffmpeg') {
+    args.push('--ffmpeg-location', FFMPEG_PATH);
+  }
+  if (YT_DLP_COOKIES) args.push('--cookies', YT_DLP_COOKIES);
+  args.push('-f', `${entry.formatId}+${entry.audioFormatId}`);
+  args.push('-o', tempFile);
+  args.push(entry.inputUrl);
+
+  try {
+    child = spawn(YT_DLP_PATH, args, {
+      windowsHide: true,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+  } catch (error) {
+    cleanup();
+    throw new ApiError(502, 'Could not start yt-dlp to merge this video.');
+  }
+
+  console.log(
+    `[ytdlp-media] merging formats ${entry.formatId}+${entry.audioFormatId}`
+  );
+
+  let stderr = '';
+  child.stderr.on('data', (chunk) => {
+    stderr = (stderr + chunk.toString('utf8')).slice(-4000);
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        kill();
+        reject(new Error('merged download timed out'));
+      }, MEDIA_TIMEOUT_MS);
+      timer.unref();
+
+      child.once('error', (error) => reject(error));
+      child.once('close', async (code) => {
+        if (code !== 0) {
+          reject(new Error(`yt-dlp exited with code ${code}`));
+          return;
+        }
+        try {
+          const stat = await fsp.stat(tempFile);
+          if (!stat.size) throw new Error('merged file is empty');
+          resolve();
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+  } catch (error) {
+    cleanup();
+    if (clientGone) return;
+    console.warn('[ytdlp-media] merge failed:', error.message, stderr.slice(-200));
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    throw new ApiError(
+      502,
+      'Could not prepare this video with audio. Try again in a moment.'
+    );
+  }
+
+  if (clientGone) {
+    cleanup();
+    return;
+  }
+
+  let size;
+  try {
+    size = (await fsp.stat(tempFile)).size;
+  } catch {
+    cleanup();
+    throw new ApiError(502, 'The merged video disappeared before it could be sent.');
+  }
+
+  // Only serve the finished MP4 once it exists, so headers stay accurate.
+  res.setHeader('content-type', 'video/mp4');
+  res.setHeader('cache-control', 'no-store');
+  res.setHeader('accept-ranges', 'bytes');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (download) {
+    res.setHeader('content-disposition', contentDisposition(requestedName));
+  }
+
+  if (req.method === 'HEAD') {
+    res.setHeader('content-length', String(size));
+    cleanup();
+    res.end();
+    return;
+  }
+
+  let start = 0;
+  let end = size - 1;
+  const range = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+  const match = range.match(/^bytes=(\d*)-(\d*)$/);
+  if (match) {
+    if (match[1] !== '') start = Number(match[1]);
+    if (match[2] !== '') end = Number(match[2]);
+    if (
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      start < 0 ||
+      end < start ||
+      start >= size
+    ) {
+      res.setHeader('content-range', `bytes */${size}`);
+      cleanup();
+      throw new ApiError(416, 'That byte range cannot be served.');
+    }
+    end = Math.min(end, size - 1);
+    res.statusCode = 206;
+    res.setHeader('content-range', `bytes ${start}-${end}/${size}`);
+  }
+  res.setHeader('content-length', String(end - start + 1));
+
+  const stream = fs.createReadStream(tempFile, { start, end });
+  stream.on('error', () => {
+    cleanup();
+    res.destroy();
+  });
+  // Delete only after all bytes reached the client (or the client vanished).
+  res.once('finish', cleanup);
+  res.once('close', () => {
+    stream.destroy();
+    cleanup();
+  });
+  stream.pipe(res);
+}
+
+/**
+ * Remove leftover merged-video scratch files. Normal downloads delete their
+ * own file as soon as streaming ends; this only catches crashes, hard kills
+ * or a client that vanished mid-mux. Only files with our prefix are touched.
+ */
+async function pruneMergedTempFiles(dir = YT_DLP_TEMP_DIR, maxAgeMs = MERGE_TEMP_MAX_AGE_MS) {
+  let names;
+  try {
+    names = await fsp.readdir(dir);
+  } catch {
+    return 0;
+  }
+  const now = Date.now();
+  let removed = 0;
+  await Promise.all(
+    names
+      .filter((name) => MERGE_TEMP_PREFIXES.some((prefix) => name.startsWith(prefix)))
+      .map(async (name) => {
+        const full = path.join(dir, name);
+        try {
+          const stat = await fsp.stat(full);
+          if (now - stat.mtimeMs < maxAgeMs) return;
+          await fsp.unlink(full);
+          removed += 1;
+        } catch {
+          /* already gone or still locked */
+        }
+      })
+  );
+  return removed;
+}
+
+let lastMergeSweepAt = 0;
+function maybePruneMergedTempFiles() {
+  // Cheap, throttled housekeeping triggered by user requests (including a
+  // page refresh); never blocks the resolve itself.
+  if (Date.now() - lastMergeSweepAt < 60_000) return;
+  lastMergeSweepAt = Date.now();
+  pruneMergedTempFiles().catch(() => {});
 }
 
 function isAllowedMediaHost(hostname) {
@@ -8949,17 +9094,28 @@ function shutdown(signal) {
 }
 
 function start() {
-  console.log(`  yt-dlp fallback: ${YT_DLP_PATH || 'disabled'}`);
   console.log(
-    `  instagram providers: ${INSTAGRAM_PROVIDER_ORDER.join(' -> ')}` +
-      ` (cobalt: ${COBALT_CONFIGURED ? COBALT_API_URL : 'off'})`
+    `  yt-dlp fallback: ${YT_DLP_PATH || 'disabled'}` +
+      ` (ffmpeg: ${FFMPEG_AVAILABLE ? FFMPEG_PATH : 'not found — video+audio muxing unavailable'})`
   );
+  console.log(
+    `  instagram resolver: ytdlp` +
+      ` | cobalt fallbacks (tiktok/facebook/pinterest/vimeo/dailymotion):` +
+      ` ${COBALT_CONFIGURED ? COBALT_API_URL : 'off'}`
+  );
+
+  // Clean scratch files from a previous run and keep sweeping periodically.
+  // Merged videos are never kept: they are streamed then deleted right away.
+  pruneMergedTempFiles().then((removed) => {
+    if (removed) console.log(`  removed ${removed} stale merged temp file(s)`);
+  });
+  setInterval(() => pruneMergedTempFiles().catch(() => {}), 5 * 60 * 1000).unref();
   if (YT_DLP_COOKIES) console.log(`  yt-dlp cookies: ${YT_DLP_COOKIES}`);
 
   server.listen(PORT, HOST, () => {
     const shown = HOST === '0.0.0.0' ? 'localhost' : HOST;
     const url = `http://${shown}:${PORT}`;
-    console.log(`\n  TokGrab running at ${url}\n`);
+    console.log(`\n  FastMediaDL running at ${url}\n`);
 
     if (process.env.OPEN_BROWSER === '1') {
       const { spawn } = require('node:child_process');
@@ -9044,6 +9200,8 @@ module.exports = {
   isKoyebHosted,
   resolvePublicOrigin,
   mapYtDlpInfo,
+  getYtDlpMedia,
+  pruneMergedTempFiles,
   pickYtDlpVideo,
   pickYtDlpAudio,
   pickYtDlpVideoFormat,
@@ -9098,7 +9256,6 @@ module.exports = {
   cobaltPlatforms: COBALT_PLATFORMS,
   handleProviderMedia,
   providerMediaStore,
-  instagramProviderOrder: INSTAGRAM_PROVIDER_ORDER,
   instagramProviderStats,
   resolveVkMedia,
   resolveVimeoMedia,

@@ -2,11 +2,14 @@
 
 /* Shared site behaviour: footer year, cookie notice and ad consent. */
 
-const CONSENT_KEY = 'tokgrab:consent';
+const CONSENT_KEY = 'fastmediadl:consent';
+const LEGACY_CONSENT_KEY = 'tokgrab:consent';
 
 function readConsent() {
   try {
-    const value = localStorage.getItem(CONSENT_KEY);
+    const value =
+      localStorage.getItem(CONSENT_KEY) ||
+      localStorage.getItem(LEGACY_CONSENT_KEY);
     return value === 'accepted' || value === 'declined' ? value : null;
   } catch {
     return null;

@@ -1,25 +1,22 @@
 'use strict';
 
 /**
- * Instagram provider fallback tests: Cobalt chain, mapping,
- * failure classification, health endpoints. All provider traffic is mocked
- * (stub fetch / stub providers) — no external requests are made.
+ * Provider tests (Cobalt, Threads scraping, yt-dlp muxing, mapping,
+ * health endpoints). All provider traffic is mocked — no external
+ * requests are made.
  */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 const { createProviderMediaStore } = require('../lib/provider-media-store');
 const {
   ProviderFailure,
   ProviderFailureCategory: C,
 } = require('../lib/provider-errors');
-const {
-  parseProviderOrder,
-  runProviderChain,
-  ProviderChainFailure,
-  defaultHasUsableMedia,
-} = require('../lib/providers/fallback');
 const {
   createCobaltProvider,
   cobaltErrorCategory,
@@ -112,146 +109,163 @@ async function expectFailure(promise, category) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Provider order parsing                                              */
+/* yt-dlp muxing (video-only + audio-only -> single MP4 with sound)     */
 /* ------------------------------------------------------------------ */
 
-test('parseProviderOrder defaults and sanitizes the env value', async () => {
-  assert.deepEqual(parseProviderOrder(''), ['cobalt', 'direct', 'snapsave', 'generic', 'ytdlp']);
-  // Removed/unknown provider names (e.g. the old 'parth-dl') are dropped.
-  assert.deepEqual(parseProviderOrder('parth-dl,cobalt,,nope,cobalt'), ['cobalt']);
-  assert.deepEqual(parseProviderOrder('direct'), ['direct']);
-  assert.deepEqual(parseProviderOrder('garbage-only'), ['cobalt', 'direct', 'snapsave', 'generic', 'ytdlp']);
-});
+const AUDIO_URL = 'https://scontent.cdninstagram.com/v/t50.1-16/audio.m4a';
 
-/* ------------------------------------------------------------------ */
-/* Fallback chain                                                      */
-/* ------------------------------------------------------------------ */
-
-function stubProvider(name, behaviour) {
+function igInfo(formats) {
   return {
-    name,
-    calls: 0,
-    async resolve() {
-      this.calls += 1;
-      return behaviour();
-    },
+    id: 'IG123',
+    title: 'reel title',
+    uploader: 'smokeuser',
+    webpage_url: IG_URL,
+    duration: 12,
+    formats,
   };
 }
 
-const usable = () => ({ ok: true, video: { url: '/api/media?u=x' }, images: [] });
+const videoOnly = {
+  format_id: 'v1080',
+  url: CDN + '?v=1',
+  ext: 'mp4',
+  protocol: 'https',
+  vcodec: 'avc1.4d401f',
+  acodec: 'none',
+  width: 1080,
+  height: 1920,
+  tbr: 2500,
+};
+const audioOnly = {
+  format_id: 'a128',
+  url: AUDIO_URL,
+  ext: 'm4a',
+  protocol: 'https',
+  vcodec: 'none',
+  acodec: 'mp4a.40.2',
+  abr: 128,
+};
 
-test('chain stops at the first usable provider (cobalt first)', async () => {
-  const cobalt = stubProvider('cobalt', usable);
-  const backup = stubProvider('backup', usable);
-  const attempts = [];
-  const result = await runProviderChain(['cobalt', 'backup'], { cobalt, 'backup': backup }, IG_URL, {
-    logger: (a) => attempts.push(a),
+test('yt-dlp: video-only + audio-only becomes an ffmpeg-merged video', async () => {
+  const data = server.mapYtDlpInfo(igInfo([videoOnly, audioOnly]), 'instagram', IG_URL, {
+    ffmpegAvailable: true,
   });
-  assert.equal(result.provider, 'cobalt');
-  assert.equal(backup.calls, 0);
-  assert.equal(attempts.length, 1);
-  assert.equal(attempts[0].status, 'success');
+  assert.ok(data);
+  assert.equal(data.video.hasAudio, true);
+  const token = new URL(data.video.url, 'http://x').searchParams.get('t');
+  const entry = server.getYtDlpMedia(token);
+  assert.equal(entry.needsMerge, true);
+  assert.equal(entry.formatId, 'v1080');
+  assert.equal(entry.audioFormatId, 'a128');
+  assert.equal(entry.ext, 'mp4');
 });
 
-test('cobalt timeout and unavailability fall through to the next provider, then direct', async () => {
-  const cobalt = stubProvider('cobalt', () => {
-    throw new ProviderFailure(C.PROVIDER_TIMEOUT, 'slow', { provider: 'cobalt' });
-  });
-  const backup = stubProvider('backup', () => {
-    throw new ProviderFailure(C.PROVIDER_UNAVAILABLE, 'down', { provider: 'backup' });
-  });
-  const direct = stubProvider('direct', usable);
-  const result = await runProviderChain(
-    ['cobalt', 'backup', 'direct'],
-    { cobalt, 'backup': backup, direct },
-    IG_URL
-  );
-  assert.equal(result.provider, 'direct');
-  assert.deepEqual(
-    result.attempts.map((a) => [a.provider, a.status, a.category]),
-    [
-      ['cobalt', 'failed', 'PROVIDER_TIMEOUT'],
-      ['backup', 'failed', 'PROVIDER_UNAVAILABLE'],
-      ['direct', 'success', null],
-    ]
-  );
-});
-
-test('a raw fetch timeout error is classified as PROVIDER_TIMEOUT', async () => {
-  const cobalt = stubProvider('cobalt', () => {
-    const error = new Error('The operation was aborted due to timeout');
-    error.name = 'TimeoutError';
-    throw error;
-  });
-  const backup = stubProvider('backup', usable);
-  const result = await runProviderChain(['cobalt', 'backup'], { cobalt, 'backup': backup }, IG_URL);
-  assert.equal(result.provider, 'backup');
-  assert.equal(result.attempts[0].category, 'PROVIDER_TIMEOUT');
-});
-
-test('metadata-only and empty results are not success', async () => {
-  assert.equal(defaultHasUsableMedia({ title: 't', cover: '/x.jpg' }), false);
-  assert.equal(defaultHasUsableMedia({ video: { url: '/v.mp4' } }), true);
-  assert.equal(defaultHasUsableMedia({ images: [{ url: '/i.jpg' }] }), true);
-  assert.equal(defaultHasUsableMedia(null), false);
-
-  const cobalt = stubProvider('cobalt', () => ({ ok: true, title: 'pretty', cover: '/t.jpg', images: [] }));
-  const backup = stubProvider('backup', usable);
-  const result = await runProviderChain(['cobalt', 'backup'], { cobalt, 'backup': backup }, IG_URL);
-  assert.equal(result.provider, 'backup');
-  assert.equal(result.attempts[0].category, 'INVALID_RESPONSE');
-});
-
-test('private content is terminal: later providers are not tried', async () => {
-  const cobalt = stubProvider('cobalt', () => {
-    throw new ProviderFailure(C.PRIVATE_CONTENT, 'private', { provider: 'cobalt' });
-  });
-  const backup = stubProvider('backup', usable);
-  await assert.rejects(
-    runProviderChain(['cobalt', 'backup'], { cobalt, 'backup': backup }, IG_URL),
-    (error) => {
-      assert.ok(error instanceof ProviderChainFailure);
-      assert.equal(error.category, 'PRIVATE_CONTENT');
-      assert.equal(error.terminalFailure.category, 'PRIVATE_CONTENT');
-      return true;
-    }
-  );
-  assert.equal(backup.calls, 0);
-});
-
-test('all providers failing yields one chain failure with the attempt log', async () => {
-  const mk = (name, category) =>
-    stubProvider(name, () => {
-      throw new ProviderFailure(category, name, { provider: name });
-    });
-  const providers = {
-    cobalt: mk('cobalt', C.NO_MEDIA_FOUND),
-    'backup': mk('backup', C.RATE_LIMITED),
-    snapsave: mk('snapsave', C.INTERNAL_ERROR),
+test('yt-dlp: forceMerge selects a silent stream and schedules the ffmpeg merge', async () => {
+  const combined = {
+    format_id: 'combined720',
+    url: CDN + '?c=1',
+    ext: 'mp4',
+    protocol: 'https',
+    vcodec: 'avc1',
+    acodec: 'mp4a',
+    width: 720,
+    height: 1280,
   };
-  await assert.rejects(
-    runProviderChain(['cobalt', 'backup', 'snapsave'], providers, IG_URL),
-    (error) => {
-      assert.ok(error instanceof ProviderChainFailure);
-      assert.equal(error.attempts.length, 3);
-      assert.equal(error.category, 'INTERNAL_ERROR');
-      return true;
-    }
+  const data = server.mapYtDlpInfo(
+    igInfo([videoOnly, audioOnly, combined]),
+    'instagram',
+    IG_URL,
+    { ffmpegAvailable: true, forceMerge: true }
   );
+  const token = new URL(data.video.url, 'http://x').searchParams.get('t');
+  const entry = server.getYtDlpMedia(token);
+  assert.equal(entry.formatId, 'v1080');
+  assert.equal(entry.needsMerge, true);
+  assert.equal(entry.audioFormatId, 'a128');
 });
 
-test('unconfigured providers are skipped without being invoked', async () => {
-  const cobalt = stubProvider('cobalt', usable);
-  const backup = stubProvider('backup', usable);
-  const result = await runProviderChain(
-    ['cobalt', 'backup'],
-    { cobalt, 'backup': backup },
+test('yt-dlp: a combined stream needs no merge', async () => {
+  const combined = {
+    format_id: 'combined720',
+    url: CDN + '?c=1',
+    ext: 'mp4',
+    protocol: 'https',
+    vcodec: 'avc1',
+    acodec: 'mp4a',
+    width: 720,
+    height: 1280,
+    tbr: 1500,
+  };
+  const data = server.mapYtDlpInfo(igInfo([videoOnly, audioOnly, combined]), 'instagram', IG_URL, {
+    ffmpegAvailable: true,
+  });
+  const token = new URL(data.video.url, 'http://x').searchParams.get('t');
+  const entry = server.getYtDlpMedia(token);
+  assert.equal(entry.formatId, 'combined720');
+  assert.equal(entry.needsMerge, false);
+  assert.equal(data.video.hasAudio, true);
+});
+
+test('yt-dlp: a sound-bearing stream is served directly even when a higher-res video-only stream exists', async () => {
+  const progressive = {
+    format_id: '3',
+    url: CDN + '?progressive=1',
+    ext: 'mp4',
+    protocol: 'https',
+    // Instagram's progressive format can omit codec metadata entirely.
+  };
+  const data = server.mapYtDlpInfo(
+    igInfo([videoOnly, audioOnly, progressive]),
+    'instagram',
     IG_URL,
-    { isConfigured: (name) => name !== 'cobalt' }
+    { ffmpegAvailable: true }
   );
-  assert.equal(result.provider, 'backup');
-  assert.equal(cobalt.calls, 0);
-  assert.equal(result.attempts[0].status, 'skipped');
+  const token = new URL(data.video.url, 'http://x').searchParams.get('t');
+  const entry = server.getYtDlpMedia(token);
+  assert.equal(entry.formatId, '3');
+  assert.equal(entry.needsMerge, false);
+  assert.equal(data.video.hasAudio, true);
+});
+
+test('yt-dlp: unknown-codec progressive format must not be treated as silent', async () => {
+  const progressive = { format_id: 'prog', url: CDN + '?p=1', ext: 'mp4', protocol: 'https' };
+  const data = server.mapYtDlpInfo(igInfo([progressive]), 'instagram', IG_URL, {
+    ffmpegAvailable: true,
+  });
+  const token = new URL(data.video.url, 'http://x').searchParams.get('t');
+  assert.equal(server.getYtDlpMedia(token).needsMerge, false);
+  assert.equal(data.video.hasAudio, true);
+});
+
+test('yt-dlp: without ffmpeg a combined stream is preferred so audio survives', async () => {
+  const combined = {
+    format_id: 'combined576',
+    url: CDN + '?c=2',
+    ext: 'mp4',
+    protocol: 'https',
+    vcodec: 'avc1',
+    acodec: 'mp4a',
+    width: 576,
+    height: 1024,
+  };
+  const data = server.mapYtDlpInfo(igInfo([videoOnly, audioOnly, combined]), 'instagram', IG_URL, {
+    ffmpegAvailable: false,
+  });
+  const token = new URL(data.video.url, 'http://x').searchParams.get('t');
+  const entry = server.getYtDlpMedia(token);
+  assert.equal(entry.formatId, 'combined576');
+  assert.equal(entry.needsMerge, false);
+  assert.equal(data.video.hasAudio, true);
+});
+
+test('yt-dlp: without ffmpeg and no combined stream, video-only is kept', async () => {
+  const data = server.mapYtDlpInfo(igInfo([videoOnly, audioOnly]), 'instagram', IG_URL, {
+    ffmpegAvailable: false,
+  });
+  const token = new URL(data.video.url, 'http://x').searchParams.get('t');
+  const entry = server.getYtDlpMedia(token);
+  assert.equal(entry.needsMerge, false);
+  assert.equal(data.video.hasAudio, false);
 });
 
 /* ------------------------------------------------------------------ */
@@ -441,6 +455,30 @@ test('cobalt health requires the instagram service', async () => {
 /* ------------------------------------------------------------------ */
 /* Media store + mapper integration (server.js, real helpers)          */
 /* ------------------------------------------------------------------ */
+
+test('stale merged temp files are swept, fresh ones and other files kept', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fastmediadl-sweep-'));
+  const oldFile = path.join(dir, 'fastmediadl-merge-old.mp4');
+  const legacyFile = path.join(dir, 'tokgrab-merge-legacy.mp4');
+  const freshFile = path.join(dir, 'fastmediadl-merge-fresh.mp4');
+  const other = path.join(dir, 'unrelated.tmp');
+  fs.writeFileSync(oldFile, 'x');
+  fs.writeFileSync(legacyFile, 'x');
+  fs.writeFileSync(freshFile, 'x');
+  fs.writeFileSync(other, 'x');
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  fs.utimesSync(oldFile, old, old);
+  fs.utimesSync(legacyFile, old, old);
+
+  const removed = await server.pruneMergedTempFiles(dir, 2 * 60 * 1000);
+
+  assert.equal(removed, 2);
+  assert.equal(fs.existsSync(oldFile), false);
+  assert.equal(fs.existsSync(legacyFile), false);
+  assert.equal(fs.existsSync(freshFile), true);
+  assert.equal(fs.existsSync(other), true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
 test('provider media store expires entries', async () => {
   const store = createProviderMediaStore({ ttlMs: 60000 });

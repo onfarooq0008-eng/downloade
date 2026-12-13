@@ -1346,15 +1346,15 @@ test('shouldTrustProxy auto-detects Koyeb and respects overrides', () => {
   assert.equal(shouldTrustProxy({ TRUST_PROXY: '1' }), true);
   assert.equal(shouldTrustProxy({ TRUST_PROXY: 'true' }), true);
   assert.equal(shouldTrustProxy({ TRUST_PROXY: '0' }), false);
-  assert.equal(shouldTrustProxy({ KOYEB_APP_NAME: 'tokgrab' }), true);
-  assert.equal(shouldTrustProxy({ KOYEB_SERVICE_NAME: 'tokgrab' }), true);
+  assert.equal(shouldTrustProxy({ KOYEB_APP_NAME: 'fastmediadl' }), true);
+  assert.equal(shouldTrustProxy({ KOYEB_SERVICE_NAME: 'fastmediadl' }), true);
   assert.equal(shouldTrustProxy({ KOYEB_REGION: 'fra' }), true);
   assert.equal(
-    shouldTrustProxy({ KOYEB_PUBLIC_DOMAIN: 'tokgrab.koyeb.app' }),
+    shouldTrustProxy({ KOYEB_PUBLIC_DOMAIN: 'fastmediadl.koyeb.app' }),
     true
   );
   assert.equal(
-    shouldTrustProxy({ TRUST_PROXY: '0', KOYEB_APP_NAME: 'tokgrab' }),
+    shouldTrustProxy({ TRUST_PROXY: '0', KOYEB_APP_NAME: 'fastmediadl' }),
     false
   );
   assert.equal(isKoyebHosted({}), false);
@@ -1364,23 +1364,23 @@ test('shouldTrustProxy auto-detects Koyeb and respects overrides', () => {
 test('resolvePublicOrigin prefers PUBLIC_ORIGIN over Koyeb', () => {
   assert.equal(resolvePublicOrigin({}), '');
   assert.equal(
-    resolvePublicOrigin({ PUBLIC_ORIGIN: 'https://tokgrab.example.com/' }),
-    'https://tokgrab.example.com'
+    resolvePublicOrigin({ PUBLIC_ORIGIN: 'https://fastmediadl.example.com/' }),
+    'https://fastmediadl.example.com'
   );
   assert.equal(
-    resolvePublicOrigin({ KOYEB_PUBLIC_DOMAIN: 'tokgrab.koyeb.app' }),
-    'https://tokgrab.koyeb.app'
+    resolvePublicOrigin({ KOYEB_PUBLIC_DOMAIN: 'fastmediadl.koyeb.app' }),
+    'https://fastmediadl.koyeb.app'
   );
   assert.equal(
     resolvePublicOrigin({
       PUBLIC_ORIGIN: 'https://custom.example.com',
-      KOYEB_PUBLIC_DOMAIN: 'tokgrab.koyeb.app',
+      KOYEB_PUBLIC_DOMAIN: 'fastmediadl.koyeb.app',
     }),
     'https://custom.example.com'
   );
   assert.equal(
-    resolvePublicOrigin({ KOYEB_PUBLIC_DOMAIN: 'https://tokgrab.koyeb.app/' }),
-    'https://tokgrab.koyeb.app'
+    resolvePublicOrigin({ KOYEB_PUBLIC_DOMAIN: 'https://fastmediadl.koyeb.app/' }),
+    'https://fastmediadl.koyeb.app'
   );
 });
 
@@ -1463,22 +1463,22 @@ test('yt-dlp mapping picks the best direct MP4 and audio track', () => {
   assert.equal(mapped.stats.likes, 34);
   assert.deepEqual(mapped.images, []);
 
-  const video = new URL(mapped.video.url, 'https://tokgrab.test');
+  const video = new URL(mapped.video.url, 'https://fastmediadl.test');
   assert.equal(video.pathname, '/api/ytdlp/media');
   assert.ok(video.searchParams.get('t'));
-  const download = new URL(mapped.video.download, 'https://tokgrab.test');
+  const download = new URL(mapped.video.download, 'https://fastmediadl.test');
   assert.equal(download.pathname, '/api/ytdlp/media');
   assert.equal(download.searchParams.get('t'), video.searchParams.get('t'));
   assert.equal(download.searchParams.get('dl'), '1');
   assert.match(download.searchParams.get('fn'), /\.mp4$/);
   assert.ok(mapped.audio.url.startsWith('/api/ytdlp/media?t='));
 
-  const audio = new URL(mapped.audio.url, 'https://tokgrab.test');
+  const audio = new URL(mapped.audio.url, 'https://fastmediadl.test');
   assert.ok(audio.searchParams.get('t'));
   assert.notEqual(audio.searchParams.get('t'), video.searchParams.get('t'));
   assert.ok(mapped.cover.startsWith('/api/media?u='));
   assert.equal(
-    new URL(mapped.cover, 'https://tokgrab.test').searchParams.get('u'),
+    new URL(mapped.cover, 'https://fastmediadl.test').searchParams.get('u'),
     info.thumbnail
   );
 });
@@ -1592,7 +1592,7 @@ test('parseVkMetadata reads the comment-wrapped player payload', () => {
     description: 'Line one<br>Line two',
     duration: '1:02',
     date: 1700000000,
-    md_author: 'TokGrab',
+    md_author: 'FastMediaDL',
     author_href: 'https://vk.com/team',
     author_photo: 'https://sun9-1.userapi.com/avatar.jpg',
     first_frame_1280: 'https://iv.okcdn.ru/cover.jpg',
@@ -1603,7 +1603,7 @@ test('parseVkMetadata reads the comment-wrapped player payload', () => {
   };
   const holder = {
     player: { type: 'vk', params: [params] },
-    mvData: { likes: 56, commcount: 7, authorNameGenitive: 'TokGrab' },
+    mvData: { likes: 56, commcount: 7, authorNameGenitive: 'FastMediaDL' },
     videoModalInfoData: { views: 1234, ownerVerified: true },
   };
   const raw =
@@ -1622,7 +1622,7 @@ test('parseVkMetadata reads the comment-wrapped player payload', () => {
   assert.equal(mapped.duration, 62);
   assert.equal(mapped.createdAt, 1700000000);
   assert.equal(mapped.author.username, 'team');
-  assert.equal(mapped.author.nickname, 'TokGrab');
+  assert.equal(mapped.author.nickname, 'FastMediaDL');
   assert.equal(mapped.author.verified, true);
   assert.equal(mapped.stats.plays, 1234);
   assert.equal(mapped.stats.likes, 56);
@@ -1631,7 +1631,7 @@ test('parseVkMetadata reads the comment-wrapped player payload', () => {
   assert.equal(parseVideoSeconds('1:02:03'), 3723);
   assert.equal(parseVideoSeconds('PT1M2S'), 62);
 
-  const video = new URL(mapped.video.url, 'https://tokgrab.test');
+  const video = new URL(mapped.video.url, 'https://fastmediadl.test');
   assert.equal(
     video.searchParams.get('u'),
     'https://vkvd1.okcdn.ru/high.mp4?sig=1'
@@ -1730,7 +1730,7 @@ test('vimeoRenditions and mapVimeoVideo choose the largest MP4', () => {
   assert.equal(mapped.stats.plays, 900);
   assert.equal(mapped.stats.likes, 42);
 
-  const video = new URL(mapped.video.url, 'https://tokgrab.test');
+  const video = new URL(mapped.video.url, 'https://fastmediadl.test');
   assert.equal(
     video.searchParams.get('u'),
     'https://player.vimeo.com/progressive_redirect/high.mp4'
@@ -1898,23 +1898,23 @@ test('AdSense helpers normalise publisher IDs and build discovery files', () => 
   // The test process has no ADSENSE_CLIENT, so the file is a placeholder.
   assert.match(buildAdsTxt(), /AdSense is not configured/);
 
-  const robots = buildRobotsTxt('https://tokgrab.test');
+  const robots = buildRobotsTxt('https://fastmediadl.test');
   assert.match(robots, /^User-agent: \*/);
   assert.match(robots, /Disallow: \/api\//);
-  assert.match(robots, /Sitemap: https:\/\/tokgrab\.test\/sitemap\.xml/);
+  assert.match(robots, /Sitemap: https:\/\/fastmediadl\.test\/sitemap\.xml/);
 
-  const sitemap = buildSitemap('https://tokgrab.test');
+  const sitemap = buildSitemap('https://fastmediadl.test');
   assert.match(sitemap, /xmlns:image="http:\/\/www\.google\.com\/schemas\/sitemap-image\/1\.1"/);
-  assert.match(sitemap, /<image:loc>https:\/\/tokgrab\.test\/og-image\.png<\/image:loc>/);
-  assert.match(sitemap, /<loc>https:\/\/tokgrab\.test\/<\/loc>/);
-  assert.match(sitemap, /<loc>https:\/\/tokgrab\.test\/pinterest<\/loc>/);
-  assert.match(sitemap, /<loc>https:\/\/tokgrab\.test\/facebook<\/loc>/);
-  assert.match(sitemap, /<loc>https:\/\/tokgrab\.test\/threads<\/loc>/);
-  assert.match(sitemap, /<loc>https:\/\/tokgrab\.test\/instagram<\/loc>/);
-  assert.match(sitemap, /<loc>https:\/\/tokgrab\.test\/vk<\/loc>/);
-  assert.match(sitemap, /<loc>https:\/\/tokgrab\.test\/vimeo<\/loc>/);
-  assert.match(sitemap, /<loc>https:\/\/tokgrab\.test\/dailymotion<\/loc>/);
-  assert.match(sitemap, /<loc>https:\/\/tokgrab\.test\/privacy<\/loc>/);
+  assert.match(sitemap, /<image:loc>https:\/\/fastmediadl\.test\/og-image\.png<\/image:loc>/);
+  assert.match(sitemap, /<loc>https:\/\/fastmediadl\.test\/<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/fastmediadl\.test\/pinterest<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/fastmediadl\.test\/facebook<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/fastmediadl\.test\/threads<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/fastmediadl\.test\/instagram<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/fastmediadl\.test\/vk<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/fastmediadl\.test\/vimeo<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/fastmediadl\.test\/dailymotion<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/fastmediadl\.test\/privacy<\/loc>/);
 });
 
 /* ------------------------------------------------------------------ */
