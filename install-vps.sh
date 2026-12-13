@@ -1,0 +1,428 @@
+#!/usr/bin/env bash
+#
+# TokGrab one-click installer for Ubuntu / Debian VPS.
+#
+# Usage (from the project root):
+#   sudo bash install-vps.sh
+#
+# Fully non-interactive example:
+#   sudo DOMAIN=tokgrab.example.com \
+#        LETSENCRYPT_EMAIL=you@example.com \
+#        CONTACT_EMAIL=support@example.com \
+#        ADSENSE_CLIENT=ca-pub-1234567890123456 \
+#        GOOGLE_SITE_VERIFICATION=your-token \
+#        bash install-vps.sh
+#
+# What it does:
+#   - installs Node.js 24, Nginx, Certbot and the host firewall tools
+#   - copies the app to /opt/tokgrab and runs it as an unprivileged user
+#   - creates a systemd service with a private environment file
+#   - configures Nginx as a streaming reverse proxy
+#   - opens HTTP/HTTPS in UFW or OCI's iptables rules
+#   - obtains a free Let's Encrypt certificate when a domain is supplied
+#   - prints the next steps
+
+set -euo pipefail
+
+APP_NAME="tokgrab"
+APP_DIR="/opt/tokgrab"
+CONF_DIR="/etc/tokgrab"
+ENV_FILE="${CONF_DIR}/tokgrab.env"
+SERVICE_FILE="/etc/systemd/system/tokgrab.service"
+NGINX_SITE="/etc/nginx/sites-available/tokgrab"
+APP_PORT="${APP_PORT:-3000}"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+log()  { printf '%b[tokgrab]%b %s\n' "$BLUE" "$NC" "$*"; }
+ok()   { printf '%b[ok]%b %s\n' "$GREEN" "$NC" "$*"; }
+warn() { printf '%b[warn]%b %s\n' "$YELLOW" "$NC" "$*"; }
+die()  { printf '%b[error]%b %s\n' "$RED" "$NC" "$*" >&2; exit 1; }
+
+is_oracle_cloud() {
+  local tag=""
+  if [[ -r /sys/class/dmi/id/chassis_asset_tag ]]; then
+    tag="$(tr -d '\n' < /sys/class/dmi/id/chassis_asset_tag)"
+  fi
+  [[ "${tag}" == "OracleCloud.com" ]]
+}
+
+[[ "${EUID}" -eq 0 ]] || die "Run this script with sudo: sudo bash install-vps.sh"
+[[ -f "server.js" && -d "public" ]] || die "Run this from the TokGrab project root (the folder containing server.js)."
+
+if [[ -d "${APP_DIR}" && "$(pwd -P)" == "$(cd "${APP_DIR}" && pwd -P)" ]]; then
+  die "Run this from the uploaded project directory, not from ${APP_DIR}."
+fi
+
+if [[ -r /etc/os-release ]]; then
+  # shellcheck disable=SC1091
+  . /etc/os-release
+fi
+case "${ID:-}" in
+  ubuntu|debian) ;;
+  *) die "This installer supports Ubuntu and Debian. Detected: ${ID:-unknown}" ;;
+esac
+
+command -v systemctl >/dev/null 2>&1 || die "systemd is required."
+
+# ---------------------------------------------------------------------------
+# Read existing settings so re-running the installer does not wipe them.
+# ---------------------------------------------------------------------------
+EXISTING_ORIGIN=""
+EXISTING_CONTACT=""
+EXISTING_ADSENSE=""
+EXISTING_VERIFY=""
+EXISTING_HTTPS_PROXY=""
+EXISTING_HTTP_PROXY=""
+EXISTING_NO_PROXY=""
+if [[ -f "${ENV_FILE}" ]]; then
+  EXISTING_ORIGIN="$(grep -E '^PUBLIC_ORIGIN=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
+  EXISTING_CONTACT="$(grep -E '^CONTACT_EMAIL=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
+  EXISTING_ADSENSE="$(grep -E '^ADSENSE_CLIENT=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
+  EXISTING_VERIFY="$(grep -E '^GOOGLE_SITE_VERIFICATION=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
+  EXISTING_HTTPS_PROXY="$(grep -E '^HTTPS_PROXY=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
+  EXISTING_HTTP_PROXY="$(grep -E '^HTTP_PROXY=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
+  EXISTING_NO_PROXY="$(grep -E '^NO_PROXY=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
+fi
+
+DEFAULT_DOMAIN=""
+if [[ -n "${DOMAIN:-}" ]]; then
+  DEFAULT_DOMAIN="${DOMAIN}"
+elif [[ "${EXISTING_ORIGIN}" == https://* ]]; then
+  DEFAULT_DOMAIN="${EXISTING_ORIGIN#https://}"
+fi
+
+# ---------------------------------------------------------------------------
+# Prompts (skipped when stdin is not a terminal or NONINTERACTIVE=1)
+# ---------------------------------------------------------------------------
+if [[ -t 0 && -z "${NONINTERACTIVE:-}" ]]; then
+  printf '\n%b\n' "${BLUE}TokGrab VPS setup${NC}"
+  printf "A domain with a DNS A record pointing at this server enables free HTTPS.\n"
+  printf "Leave the domain blank to serve plain HTTP on the server IP.\n\n"
+
+  read -r -p "Domain (e.g. tokgrab.example.com) [${DEFAULT_DOMAIN}]: " INPUT_DOMAIN
+  DOMAIN="${INPUT_DOMAIN:-${DEFAULT_DOMAIN}}"
+
+  read -r -p "Let's Encrypt email [admin@${DOMAIN:-example.com}]: " INPUT_LE_EMAIL
+  LETSENCRYPT_EMAIL="${INPUT_LE_EMAIL:-${LETSENCRYPT_EMAIL:-admin@${DOMAIN:-example.com}}}"
+
+  read -r -p "Public contact email [${EXISTING_CONTACT:-support@${DOMAIN:-example.com}}]: " INPUT_CONTACT
+  CONTACT_EMAIL="${INPUT_CONTACT:-${EXISTING_CONTACT:-support@${DOMAIN:-example.com}}}"
+
+  read -r -p "Google AdSense client ID (optional) [${EXISTING_ADSENSE}]: " INPUT_ADSENSE
+  ADSENSE_CLIENT="${INPUT_ADSENSE:-${EXISTING_ADSENSE}}"
+
+  read -r -p "Search Console verification token (optional) [${EXISTING_VERIFY}]: " INPUT_VERIFY
+  GOOGLE_SITE_VERIFICATION="${INPUT_VERIFY:-${EXISTING_VERIFY}}"
+else
+  DOMAIN="${DOMAIN:-${DEFAULT_DOMAIN}}"
+  LETSENCRYPT_EMAIL="${LETSENCRYPT_EMAIL:-}"
+  CONTACT_EMAIL="${CONTACT_EMAIL:-${EXISTING_CONTACT:-support@${DOMAIN:-example.com}}}"
+  ADSENSE_CLIENT="${ADSENSE_CLIENT:-${EXISTING_ADSENSE}}"
+  GOOGLE_SITE_VERIFICATION="${GOOGLE_SITE_VERIFICATION:-${EXISTING_VERIFY}}"
+fi
+
+# Normalise the domain and validate it.
+DOMAIN="${DOMAIN#http://}"
+DOMAIN="${DOMAIN#https://}"
+DOMAIN="${DOMAIN%/}"
+DOMAIN="$(printf '%s' "${DOMAIN}" | tr '[:upper:]' '[:lower:]')"
+if [[ -n "${DOMAIN}" ]] && ! [[ "${DOMAIN}" =~ ^[A-Za-z0-9.-]+$ ]]; then
+  die "Invalid domain: ${DOMAIN}"
+fi
+
+if [[ -n "${DOMAIN}" ]]; then
+  ORIGIN="https://${DOMAIN}"
+  LETSENCRYPT_EMAIL="${LETSENCRYPT_EMAIL:-admin@${DOMAIN}}"
+else
+  SERVER_IP="$(curl -4 -fsS --max-time 5 https://ifconfig.me 2>/dev/null \
+    || ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' \
+    || hostname -I | awk '{print $1}')"
+  [[ -n "${SERVER_IP}" ]] || die "Could not detect the server IP. Set DOMAIN or PUBLIC_ORIGIN and retry."
+  ORIGIN="http://${SERVER_IP}"
+  warn "No domain supplied — the site will be served over plain HTTP at ${ORIGIN}."
+fi
+
+# Outbound proxy (optional). TikTok and Instagram block most datacenter IPs,
+# including Oracle Cloud. A residential/mobile proxy can be supplied via the
+# environment or edited into the env file after installation.
+HTTPS_PROXY="${HTTPS_PROXY:-${EXISTING_HTTPS_PROXY}}"
+HTTP_PROXY="${HTTP_PROXY:-${EXISTING_HTTP_PROXY}}"
+NO_PROXY="${NO_PROXY:-${EXISTING_NO_PROXY:-127.0.0.1,localhost}}"
+
+# ---------------------------------------------------------------------------
+# Packages
+# ---------------------------------------------------------------------------
+log "Installing system packages…"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y --no-install-recommends \
+  curl ca-certificates gnupg lsb-release rsync ufw \
+  nginx certbot python3-certbot-nginx
+
+NODE_MAJOR="$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1 || true)"
+if [[ -z "${NODE_MAJOR}" || "${NODE_MAJOR}" -lt 24 ]]; then
+  log "Installing Node.js 24 LTS…"
+  curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+  apt-get install -y nodejs
+fi
+ok "Node.js $(node -v) available"
+
+# ---------------------------------------------------------------------------
+# Application user and files
+# ---------------------------------------------------------------------------
+log "Creating the ${APP_NAME} service user…"
+if ! getent group "${APP_NAME}" >/dev/null 2>&1; then
+  groupadd --system "${APP_NAME}"
+fi
+if ! id -u "${APP_NAME}" >/dev/null 2>&1; then
+  useradd --system --gid "${APP_NAME}" --home "${APP_DIR}" --shell /usr/sbin/nologin "${APP_NAME}"
+fi
+
+log "Copying the application to ${APP_DIR}…"
+mkdir -p "${APP_DIR}"
+rsync -a --delete \
+  --exclude 'tools/node' \
+  --exclude 'test' \
+  --exclude '.git' \
+  --exclude 'node_modules' \
+  --exclude 'install-vps.sh' \
+  --exclude 'start.cmd' \
+  --exclude '*.zip' \
+  --exclude '*.log' \
+  ./ "${APP_DIR}/"
+
+chown -R "${APP_NAME}:${APP_NAME}" "${APP_DIR}"
+chmod -R u=rwX,go=rX "${APP_DIR}"
+
+# ---------------------------------------------------------------------------
+# Environment file (kept outside the app directory)
+# ---------------------------------------------------------------------------
+log "Writing ${ENV_FILE}…"
+mkdir -p "${CONF_DIR}"
+{
+  cat <<EOF
+NODE_ENV=production
+HOST=127.0.0.1
+PORT=${APP_PORT}
+TRUST_PROXY=1
+PUBLIC_ORIGIN=${ORIGIN}
+CONTACT_EMAIL=${CONTACT_EMAIL}
+ADSENSE_CLIENT=${ADSENSE_CLIENT}
+GOOGLE_SITE_VERIFICATION=${GOOGLE_SITE_VERIFICATION}
+NODE_USE_ENV_PROXY=1
+EOF
+  if [[ -n "${HTTPS_PROXY}" ]]; then
+    printf 'HTTPS_PROXY=%s\n' "${HTTPS_PROXY}"
+  fi
+  if [[ -n "${HTTP_PROXY}" ]]; then
+    printf 'HTTP_PROXY=%s\n' "${HTTP_PROXY}"
+  fi
+  if [[ -n "${NO_PROXY}" ]]; then
+    printf 'NO_PROXY=%s\n' "${NO_PROXY}"
+  fi
+} > "${ENV_FILE}"
+chmod 600 "${ENV_FILE}"
+chown root:root "${ENV_FILE}"
+
+# ---------------------------------------------------------------------------
+# systemd service
+# ---------------------------------------------------------------------------
+log "Creating the systemd service…"
+NODE_BIN="$(command -v node)"
+cat > "${SERVICE_FILE}" <<EOF
+[Unit]
+Description=TokGrab media downloader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${APP_NAME}
+Group=${APP_NAME}
+WorkingDirectory=${APP_DIR}
+EnvironmentFile=${ENV_FILE}
+ExecStart=${NODE_BIN} ${APP_DIR}/server.js
+Restart=always
+RestartSec=3
+SyslogIdentifier=tokgrab
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# ---------------------------------------------------------------------------
+# Nginx reverse proxy
+# ---------------------------------------------------------------------------
+log "Configuring Nginx…"
+if [[ -n "${DOMAIN}" ]]; then
+  SERVER_NAME="${DOMAIN}"
+else
+  SERVER_NAME="_"
+fi
+
+cat > "${NGINX_SITE}" <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${SERVER_NAME};
+
+    client_max_body_size 1m;
+
+    location / {
+        proxy_pass http://127.0.0.1:${APP_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+}
+EOF
+
+ln -sf "${NGINX_SITE}" /etc/nginx/sites-enabled/tokgrab
+rm -f /etc/nginx/sites-enabled/default
+nginx -t
+systemctl enable --now nginx
+systemctl reload nginx
+
+# ---------------------------------------------------------------------------
+# Start the app
+# ---------------------------------------------------------------------------
+log "Starting TokGrab…"
+systemctl daemon-reload
+systemctl enable --now tokgrab
+sleep 2
+
+if ! systemctl is-active --quiet tokgrab; then
+  journalctl -u tokgrab -n 40 --no-pager || true
+  die "TokGrab failed to start. Check the log above."
+fi
+
+if ! curl -fsS "http://127.0.0.1:${APP_PORT}/api/health" >/dev/null; then
+  die "TokGrab is running but the health check failed."
+fi
+ok "TokGrab is healthy on 127.0.0.1:${APP_PORT}"
+
+# ---------------------------------------------------------------------------
+# Firewall (before Certbot so HTTP-01 validation can reach Nginx)
+# ---------------------------------------------------------------------------
+if is_oracle_cloud; then
+  log "Oracle Cloud detected — configuring the OCI iptables firewall…"
+
+  # OCI's Ubuntu images use raw iptables + netfilter-persistent. UFW conflicts
+  # with the default REJECT rule, so disable it if a previous run enabled it.
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    warn "UFW is active; disabling it to avoid conflicting with OCI's iptables rules."
+    ufw --force disable >/dev/null 2>&1 || true
+  fi
+
+  if command -v iptables >/dev/null 2>&1; then
+    for port in 80 443; do
+      if ! iptables -C INPUT -p tcp -m state --state NEW --dport "${port}" -j ACCEPT 2>/dev/null; then
+        iptables -I INPUT 1 -p tcp -m state --state NEW --dport "${port}" -j ACCEPT \
+          || warn "Could not add the IPv4 rule for TCP ${port}."
+      fi
+      if command -v ip6tables >/dev/null 2>&1; then
+        if ! ip6tables -C INPUT -p tcp -m state --state NEW --dport "${port}" -j ACCEPT 2>/dev/null; then
+          ip6tables -I INPUT 1 -p tcp -m state --state NEW --dport "${port}" -j ACCEPT 2>/dev/null || true
+        fi
+      fi
+    done
+
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+      netfilter-persistent save >/dev/null 2>&1 || warn "Could not save the iptables rules."
+      systemctl enable netfilter-persistent >/dev/null 2>&1 || true
+    else
+      warn "netfilter-persistent is missing; install iptables-persistent so the rules survive a reboot."
+    fi
+  else
+    warn "iptables was not found; open TCP 80 and 443 manually."
+  fi
+
+  warn "In the Oracle Cloud console, add ingress rules for TCP 80 and 443 to the VCN Security List or NSG."
+else
+  if command -v ufw >/dev/null 2>&1; then
+    log "Configuring UFW…"
+    warn "UFW will allow OpenSSH (port 22) and Nginx. If your SSH runs on another port, press Ctrl+C now."
+    sleep 3
+    ufw allow OpenSSH >/dev/null 2>&1 || true
+    ufw allow 'Nginx Full' >/dev/null 2>&1 || true
+    ufw --force enable >/dev/null 2>&1 || true
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# HTTPS
+# ---------------------------------------------------------------------------
+if [[ -n "${DOMAIN}" ]]; then
+  log "Requesting a Let's Encrypt certificate for ${DOMAIN}…"
+  if [[ -n "${LETSENCRYPT_EMAIL}" ]]; then
+    CERTBOT_ARGS=(--nginx -d "${DOMAIN}" --non-interactive --agree-tos --redirect -m "${LETSENCRYPT_EMAIL}")
+  else
+    CERTBOT_ARGS=(--nginx -d "${DOMAIN}" --non-interactive --agree-tos --redirect --register-unsafely-without-email)
+  fi
+
+  if certbot "${CERTBOT_ARGS[@]}"; then
+    ok "HTTPS enabled"
+  else
+    warn "Certbot could not issue a certificate yet."
+    warn "Point the DNS A record for ${DOMAIN} at this server, then run:"
+    warn "  sudo certbot --nginx -d ${DOMAIN}"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+printf '\n%b\n\n' "${GREEN}TokGrab is installed.${NC}"
+printf "  URL:       %s\n" "${ORIGIN}"
+printf "  Service:   systemctl status tokgrab\n"
+printf "  Logs:      journalctl -u tokgrab -f\n"
+printf "  Config:    %s\n" "${ENV_FILE}"
+printf "  App files: %s\n\n" "${APP_DIR}"
+
+cat <<'EOF'
+Next steps:
+  1. Point your domain's DNS A/AAAA records at this server.
+  2. Set ADSENSE_CLIENT and GOOGLE_SITE_VERIFICATION in the config file if needed:
+       sudo nano /etc/tokgrab/tokgrab.env
+       sudo systemctl restart tokgrab
+  3. Submit https://your-domain/sitemap.xml in Google Search Console.
+  4. Check /robots.txt, /ads.txt and /sitemap.xml in a browser.
+  5. On a cloud VPS, TikTok/Instagram may block the server IP. Add a
+     residential/mobile proxy to the config if those tools fail:
+       HTTPS_PROXY=http://user:pass@proxy-host:port
+       HTTP_PROXY=http://user:pass@proxy-host:port
+       NO_PROXY=127.0.0.1,localhost
+     NODE_USE_ENV_PROXY=1 is already set. Restart the service after editing.
+EOF
+
+if is_oracle_cloud; then
+  printf '\n%bOracle Cloud:%b also add ingress rules for TCP 80 and 443 in the\n' "${YELLOW}" "${NC}"
+  printf 'VCN Security List (or the instance NSG). The host firewall is already configured.\n'
+fi
+
+if [[ -n "${DOMAIN}" ]]; then
+  printf "\nThen open: https://%s\n\n" "${DOMAIN}"
+else
+  printf "\nThen open: %s\n\n" "${ORIGIN}"
+fi

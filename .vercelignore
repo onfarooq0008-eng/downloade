@@ -1,0 +1,11 @@
+tools/
+test/
+*.zip
+start.cmd
+node_modules/
+.env
+.env.*
+.git/
+*.log
+.vercel/
+vercel-static/

@@ -1,0 +1,21 @@
+{
+  "name": "TokGrab",
+  "short_name": "TokGrab",
+  "description": "Free, no-login downloaders for TikTok, Pinterest, Facebook, Threads, Instagram, VK, Vimeo and Dailymotion media.",
+  "lang": "en",
+  "dir": "ltr",
+  "categories": ["multimedia", "utilities"],
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#060609",
+  "theme_color": "#060609",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

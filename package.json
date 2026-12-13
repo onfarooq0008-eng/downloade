@@ -1,0 +1,17 @@
+{
+  "name": "tokgrab",
+  "version": "1.5.0",
+  "private": true,
+  "description": "TikTok, Pinterest, Facebook, Threads, Instagram, VK, Vimeo and Dailymotion media downloader — zero-dependency Node.js web app",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "build": "node vercel-build.js",
+    "test": "node --test test/server.test.js"
+  },
+  "engines": {
+    "node": "24.x"
+  },
+  "license": "MIT"
+}

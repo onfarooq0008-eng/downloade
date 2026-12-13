@@ -1,0 +1,9 @@
+* text=auto
+
+# Keep shell scripts and container files LF so they run on Linux as-is.
+*.sh text eol=lf
+Dockerfile text eol=lf
+docker-compose.yml text eol=lf
+
+# Windows launchers must stay CRLF.
+*.cmd text eol=crlf

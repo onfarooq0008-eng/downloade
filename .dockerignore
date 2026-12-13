@@ -1,0 +1,25 @@
+# Keep the build context small and Linux-clean.
+tools/
+test/
+node_modules/
+api/
+vercel.json
+vercel-build.js
+.vercel/
+.vercelignore
+vercel-static/
+npm-debug.log*
+*.log
+.git/
+.gitignore
+.gitattributes
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+start.cmd
+install-vps.sh
+README.md
+Dockerfile
+docker-compose.yml
+.dockerignore
