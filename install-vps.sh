@@ -14,7 +14,7 @@
 #        bash install-vps.sh
 #
 # What it does:
-#   - installs Node.js 24, Nginx, Certbot and the host firewall tools
+#   - installs Node.js 24, yt-dlp, Nginx, Certbot and the host firewall tools
 #   - copies the app to /opt/tokgrab and runs it as an unprivileged user
 #   - creates a systemd service with a private environment file
 #   - configures Nginx as a streaming reverse proxy
@@ -76,17 +76,13 @@ EXISTING_ORIGIN=""
 EXISTING_CONTACT=""
 EXISTING_ADSENSE=""
 EXISTING_VERIFY=""
-EXISTING_HTTPS_PROXY=""
-EXISTING_HTTP_PROXY=""
-EXISTING_NO_PROXY=""
+EXISTING_YT_DLP_COOKIES=""
 if [[ -f "${ENV_FILE}" ]]; then
   EXISTING_ORIGIN="$(grep -E '^PUBLIC_ORIGIN=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
   EXISTING_CONTACT="$(grep -E '^CONTACT_EMAIL=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
   EXISTING_ADSENSE="$(grep -E '^ADSENSE_CLIENT=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
   EXISTING_VERIFY="$(grep -E '^GOOGLE_SITE_VERIFICATION=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
-  EXISTING_HTTPS_PROXY="$(grep -E '^HTTPS_PROXY=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
-  EXISTING_HTTP_PROXY="$(grep -E '^HTTP_PROXY=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
-  EXISTING_NO_PROXY="$(grep -E '^NO_PROXY=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
+  EXISTING_YT_DLP_COOKIES="$(grep -E '^YT_DLP_COOKIES=' "${ENV_FILE}" | tail -n1 | cut -d= -f2- || true)"
 fi
 
 DEFAULT_DOMAIN=""
@@ -147,12 +143,8 @@ else
   warn "No domain supplied — the site will be served over plain HTTP at ${ORIGIN}."
 fi
 
-# Outbound proxy (optional). TikTok and Instagram block most datacenter IPs,
-# including Oracle Cloud. A residential/mobile proxy can be supplied via the
-# environment or edited into the env file after installation.
-HTTPS_PROXY="${HTTPS_PROXY:-${EXISTING_HTTPS_PROXY}}"
-HTTP_PROXY="${HTTP_PROXY:-${EXISTING_HTTP_PROXY}}"
-NO_PROXY="${NO_PROXY:-${EXISTING_NO_PROXY:-127.0.0.1,localhost}}"
+# Optional cookies file for yt-dlp (Instagram/Facebook often need a login).
+YT_DLP_COOKIES="${YT_DLP_COOKIES:-${EXISTING_YT_DLP_COOKIES}}"
 
 # ---------------------------------------------------------------------------
 # Packages
@@ -173,6 +165,37 @@ fi
 ok "Node.js $(node -v) available"
 
 # ---------------------------------------------------------------------------
+# yt-dlp fallback resolver
+# ---------------------------------------------------------------------------
+# The native resolvers handle every request first; yt-dlp is only spawned when
+# one of them fails. Install the self-contained official binary (no Python
+# needed) for the machine's architecture. A missing yt-dlp never blocks the
+# installer — the app simply keeps using the native resolvers.
+YT_DLP_BIN="/usr/local/bin/yt-dlp"
+case "$(uname -m)" in
+  x86_64|amd64) YT_DLP_ASSET="yt-dlp_linux" ;;
+  aarch64|arm64) YT_DLP_ASSET="yt-dlp_linux_aarch64" ;;
+  armv7l|armv7) YT_DLP_ASSET="yt-dlp_linux_armv7l" ;;
+  *) YT_DLP_ASSET="" ;;
+esac
+
+if [[ -n "${YT_DLP_ASSET}" ]]; then
+  log "Installing yt-dlp (${YT_DLP_ASSET})…"
+  if curl -fsSL --retry 2 --max-time 120 \
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/${YT_DLP_ASSET}" \
+    -o "${YT_DLP_BIN}.download"; then
+    chmod 755 "${YT_DLP_BIN}.download"
+    mv -f "${YT_DLP_BIN}.download" "${YT_DLP_BIN}"
+    ok "$("${YT_DLP_BIN}" --version 2>/dev/null || echo 'yt-dlp') installed"
+  else
+    rm -f "${YT_DLP_BIN}.download"
+    warn "Could not download yt-dlp. The native resolvers will still work."
+  fi
+else
+  warn "No official yt-dlp binary for $(uname -m). The native resolvers will still work."
+fi
+
+# ---------------------------------------------------------------------------
 # Application user and files
 # ---------------------------------------------------------------------------
 log "Creating the ${APP_NAME} service user…"
@@ -186,7 +209,7 @@ fi
 log "Copying the application to ${APP_DIR}…"
 mkdir -p "${APP_DIR}"
 rsync -a --delete \
-  --exclude 'tools/node' \
+  --exclude 'tools' \
   --exclude 'test' \
   --exclude '.git' \
   --exclude 'node_modules' \
@@ -214,16 +237,11 @@ PUBLIC_ORIGIN=${ORIGIN}
 CONTACT_EMAIL=${CONTACT_EMAIL}
 ADSENSE_CLIENT=${ADSENSE_CLIENT}
 GOOGLE_SITE_VERIFICATION=${GOOGLE_SITE_VERIFICATION}
-NODE_USE_ENV_PROXY=1
+YT_DLP_PATH=${YT_DLP_BIN}
+YT_DLP_TIMEOUT_MS=25000
 EOF
-  if [[ -n "${HTTPS_PROXY}" ]]; then
-    printf 'HTTPS_PROXY=%s\n' "${HTTPS_PROXY}"
-  fi
-  if [[ -n "${HTTP_PROXY}" ]]; then
-    printf 'HTTP_PROXY=%s\n' "${HTTP_PROXY}"
-  fi
-  if [[ -n "${NO_PROXY}" ]]; then
-    printf 'NO_PROXY=%s\n' "${NO_PROXY}"
+  if [[ -n "${YT_DLP_COOKIES}" ]]; then
+    printf 'YT_DLP_COOKIES=%s\n' "${YT_DLP_COOKIES}"
   fi
 } > "${ENV_FILE}"
 chmod 600 "${ENV_FILE}"
@@ -408,12 +426,12 @@ Next steps:
        sudo systemctl restart tokgrab
   3. Submit https://your-domain/sitemap.xml in Google Search Console.
   4. Check /robots.txt, /ads.txt and /sitemap.xml in a browser.
-  5. On a cloud VPS, TikTok/Instagram may block the server IP. Add a
-     residential/mobile proxy to the config if those tools fail:
-       HTTPS_PROXY=http://user:pass@proxy-host:port
-       HTTP_PROXY=http://user:pass@proxy-host:port
-       NO_PROXY=127.0.0.1,localhost
-     NODE_USE_ENV_PROXY=1 is already set. Restart the service after editing.
+  5. Every tool tries its native resolver first and automatically falls back
+     to yt-dlp. On a cloud VPS, TikTok/Instagram may still block the server IP.
+     If they do, export cookies from a logged-in browser and set:
+       YT_DLP_COOKIES=/etc/tokgrab/cookies.txt
+       sudo systemctl restart tokgrab
+     Keep the cookies file at chmod 600 and refresh it when it expires.
 EOF
 
 if is_oracle_cloud; then

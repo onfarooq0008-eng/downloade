@@ -223,6 +223,12 @@ function renderPreview(data) {
 }
 
 function render(data) {
+  // Unified resolver responses reuse the legacy shape, but normalize the
+  // few fields this renderer dereferences so a provider payload with
+  // missing metadata can never break the result panel.
+  data.images = Array.isArray(data.images) ? data.images : [];
+  data.author = data.author || {};
+  data.stats = data.stats || {};
   currentData = data;
 
   const avatar = $('#resAvatar');
@@ -285,6 +291,26 @@ function render(data) {
 /* Fetching                                                            */
 /* ------------------------------------------------------------------ */
 
+function detectHomepagePlatform(value) {
+  try {
+    const match = String(value || '').match(/https?:\/\/[^\s<>"'`]+/i);
+    if (!match) return 'unknown';
+    const host = new URL(match[0].replace(/[)\],.;!?]+$/g, '')).hostname.toLowerCase();
+    const is = (domain) => host === domain || host.endsWith('.' + domain);
+    if (is('tiktok.com')) return 'tiktok';
+    if (is('instagram.com') || is('instagr.am')) return 'instagram';
+    if (is('facebook.com') || is('fb.com') || is('fb.watch') || is('fb.me')) return 'facebook';
+    if (is('threads.com') || is('threads.net')) return 'threads';
+    if (is('vk.com') || is('vkvideo.ru') || is('vk.me')) return 'vk';
+    if (is('vimeo.com')) return 'vimeo';
+    if (is('dailymotion.com') || host === 'dai.ly') return 'dailymotion';
+    if (/^pinterest\./.test(host) || /\.pinterest\./.test(host) || host === 'pin.it' || host.endsWith('.pin.it')) return 'pinterest';
+  } catch {
+    /* fall through to the TikTok endpoint, which reports invalid links */
+  }
+  return 'unknown';
+}
+
 async function go(raw) {
   const value = String(raw || '').trim();
   if (!value) {
@@ -303,7 +329,15 @@ async function go(raw) {
   setLoading(true);
 
   try {
-    const response = await fetch('/api/resolve?url=' + encodeURIComponent(value), {
+    // TikTok keeps its dedicated endpoint. Any other supported platform
+    // pasted here is auto-detected and resolved through the unified v1
+    // resolver, whose response carries the same fields this page renders.
+    const platform = detectHomepagePlatform(value);
+    const endpoint =
+      platform === 'tiktok' || platform === 'unknown'
+        ? '/api/resolve?url='
+        : '/api/v1/resolve?url=';
+    const response = await fetch(endpoint + encodeURIComponent(value), {
       signal: mine.signal,
       headers: { accept: 'application/json' },
     });
@@ -317,7 +351,11 @@ async function go(raw) {
 
     if (!data) throw new Error('The server gave an unexpected response. Please try again.');
     if (!response.ok || !data.ok) {
-      throw new Error(data.error || 'Could not fetch this video.');
+      const message =
+        typeof data.error === 'string'
+          ? data.error
+          : (data.error && data.error.message) || data.message || 'Could not fetch this video.';
+      throw new Error(message);
     }
 
     render(data);

@@ -14,10 +14,13 @@
 
 const http = require('node:http');
 const http2 = require('node:http2');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const { Readable } = require('node:stream');
+const { spawn } = require('node:child_process');
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
@@ -37,10 +40,6 @@ function isKoyebHosted(env = process.env) {
   );
 }
 
-function isVercelHosted(env = process.env) {
-  return Boolean(env.VERCEL || env.VERCEL_ENV || env.VERCEL_URL);
-}
-
 function normalizeOrigin(value) {
   const text = String(value || '').trim().replace(/\/+$/, '');
   if (!text) return '';
@@ -49,8 +48,8 @@ function normalizeOrigin(value) {
 
 // Behind Caddy/Nginx, client IPs live in X-Forwarded-For. Only trust that
 // header when explicitly enabled, otherwise it can be spoofed to dodge the
-// rate limit. Serverless/PaaS edges (Koyeb, Vercel) always proxy requests, so
-// trust the header there automatically unless TRUST_PROXY=0 is set.
+// rate limit. Koyeb always proxies requests, so trust the header there
+// automatically unless TRUST_PROXY=0 is set.
 function shouldTrustProxy(env = process.env) {
   const raw = String(env.TRUST_PROXY || '').trim().toLowerCase();
   if (raw === '0' || raw === 'false' || raw === 'no' || raw === 'off') {
@@ -59,22 +58,17 @@ function shouldTrustProxy(env = process.env) {
   if (envFlag(raw)) {
     return true;
   }
-  return isKoyebHosted(env) || isVercelHosted(env);
+  return isKoyebHosted(env);
 }
 
 function resolvePublicOrigin(env = process.env) {
   const explicit = normalizeOrigin(env.PUBLIC_ORIGIN);
   if (explicit) return explicit;
 
-  // VERCEL_PROJECT_PRODUCTION_URL is the stable production domain, even on
-  // preview deployments. VERCEL_URL is the deployment-specific fallback.
-  const vercelProduction = normalizeOrigin(env.VERCEL_PROJECT_PRODUCTION_URL);
-  if (vercelProduction) return vercelProduction;
-
   const koyeb = normalizeOrigin(env.KOYEB_PUBLIC_DOMAIN);
   if (koyeb) return koyeb;
 
-  return normalizeOrigin(env.VERCEL_URL);
+  return '';
 }
 
 const TRUST_PROXY = shouldTrustProxy();
@@ -111,6 +105,57 @@ const CRAWLER_UAS = [
   'Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)',
 ];
 
+// yt-dlp is an optional second resolver. Every request still tries the native
+// extractor first; yt-dlp is only started when that fails. This keeps normal
+// requests fast while adding a mature fallback for extractor changes and WAFs.
+const YT_DLP_PATH = (() => {
+  const explicit = String(process.env.YT_DLP_PATH || '').trim();
+  if (explicit) return explicit;
+
+  // Windows dev bundle: tools/yt-dlp.exe is not on PATH.
+  const bundled = path.join(
+    __dirname,
+    'tools',
+    process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp'
+  );
+  try {
+    if (fs.existsSync(bundled)) return bundled;
+  } catch {
+    /* fall through to PATH */
+  }
+  return 'yt-dlp';
+})();
+const YT_DLP_COOKIES = String(process.env.YT_DLP_COOKIES || '').trim();
+const YT_DLP_TIMEOUT_MS = Math.min(
+  Math.max(Number(process.env.YT_DLP_TIMEOUT_MS) || 25_000, 5_000),
+  120_000
+);
+const YT_DLP_CACHE_TTL_MS =
+  Number(process.env.YT_DLP_CACHE_TTL_MS) || 2 * 60 * 1000;
+const YT_DLP_MAX_CONCURRENT = 2;
+const YT_DLP_MAX_STREAMS = 4;
+const YT_DLP_MAX_OUTPUT = 8 * 1024 * 1024;
+const YT_DLP_CACHE_LIMIT = 200;
+const YT_DLP_MEDIA_TTL_MS = 60 * 60 * 1000;
+const YT_DLP_MEDIA_LIMIT = 500;
+
+const ytDlpCache = new Map();
+const ytDlpMedia = new Map();
+let ytDlpInFlight = 0;
+let ytDlpStreams = 0;
+
+const YT_DLP_MEDIA_TYPES = {
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  mov: 'video/quicktime',
+  webm: 'video/webm',
+  m4a: 'audio/mp4',
+  mp3: 'audio/mpeg',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  opus: 'audio/ogg',
+};
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -138,6 +183,10 @@ const MEDIA_SUFFIXES = [
   'muscdn.com',
   'byteoversea.com',
   'tikwm.com',
+  // SnapSave / FBDownloader download tokens redirect to the platform CDN.
+  // The proxy validates every redirect hop, so this only widens the first
+  // hop to the token service itself, never to arbitrary hosts.
+  'snapcdn.app',
   // Pinterest
   'pinimg.com',
   'pinterest.com',
@@ -188,11 +237,20 @@ const MEDIA_SUFFIXES = [
   // VK video and cover CDNs
   'okcdn.ru',
   'userapi.com',
-  // Vimeo progressive redirects and image CDN
+  'vkuservideo.net',
+  'vk-cdn.net',
+  'vkuser.net',
+  'mycdn.me',
+  // Vimeo progressive redirects, yt-dlp progressive CDN and image CDN
   'player.vimeo.com',
   'vimeocdn.com',
+  'vod-progressive.akamaized.net',
   // Dailymotion thumbnails and avatars (video is assembled separately)
   'dmcdn.net',
+  // Dailymotion official download URLs (partner API) are served from here.
+  'cdndirector.dailymotion.com',
+  // GetInSaver may return media via its own relay host.
+  'getinsaver.com',
 ];
 
 // Only these content types are relayed by /api/media, so an allow-listed host
@@ -229,9 +287,13 @@ const CONTENT_TYPE_EXT = {
 };
 
 class ApiError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code) {
     super(message);
     this.status = status;
+    // Optional machine-readable category (INVALID_URL, NO_MEDIA, ...) so the
+    // unified /api/v1 contract can report a stable error code without the
+    // legacy frontend needing to change.
+    if (code) this.code = code;
   }
 }
 
@@ -731,13 +793,99 @@ function methodNotAllowed(res, req, allow) {
 }
 
 /* ------------------------------------------------------------------ */
-/* TikTok resolving                                                    */
+/* Universal social URL processing                                     */
 /* ------------------------------------------------------------------ */
+/*
+ * One entry point for every link a user pastes from a mobile app:
+ *
+ *   normalizeSocialUrl(input, expectedPlatform?)
+ *     -> { platform, mediaType, originalUrl, normalizedUrl, url,
+ *          mediaId, needsExpansion } | null
+ *
+ * - Parsed with the WHATWG URL parser (never string surgery).
+ * - Tracking/share parameters (cnvx, igsh, utm_*, share_id, mibextid,
+ *   fbclid, ...) are dropped because each platform is rebuilt into its
+ *   canonical form from the media identifier alone. Facebook's `v`,
+ *   `fbid` and `story_fbid` parameters ARE media identifiers and are kept.
+ * - Hostnames are validated exactly or as subdomains of an approved
+ *   domain, so look-alikes such as `instagram.com.fake-site.com` fail.
+ * - Short links (vm/vt.tiktok.com, tiktok.com/t/, fb.watch,
+ *   facebook.com/share/, instagram.com/share/) are flagged with
+ *   `needsExpansion` and resolved by expandSocialShortLink(), which
+ *   follows at most MAX_SHORT_LINK_REDIRECTS manual redirects, validates
+ *   every hop (HTTPS, approved social host, no private/local address),
+ *   and times out per hop. It never fetches arbitrary user URLs.
+ */
 
-function extractTikTokUrl(input) {
+function boundedEnvNumber(name, fallback, min, max) {
+  const value = Number(process.env[name]);
+  if (!Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(Math.max(Math.round(value), min), max);
+}
+
+const EXPAND_TIMEOUT_MS = boundedEnvNumber('EXPAND_TIMEOUT_MS', 8000, 3000, 20000);
+const SNAPSAVE_TIMEOUT_MS = boundedEnvNumber('SNAPSAVE_TIMEOUT_MS', 25000, 5000, 60000);
+const FBDOWNLOADER_TIMEOUT_MS = boundedEnvNumber('FBDOWNLOADER_TIMEOUT_MS', 25000, 5000, 60000);
+const GENERIC_API_TIMEOUT_MS = boundedEnvNumber('GENERIC_API_TIMEOUT_MS', 15000, 3000, 60000);
+const PROVIDER_TIMEOUT_MS = boundedEnvNumber('PROVIDER_TIMEOUT_MS', 45000, 5000, 120000);
+const RESOLVE_CACHE_TTL_MS = boundedEnvNumber('RESOLVE_CACHE_TTL_MS', 120000, 0, 600000);
+const MAX_SHORT_LINK_REDIRECTS = 5;
+const RESOLVE_CACHE_LIMIT = 200;
+const resolveResultCache = new Map();
+
+const TRACKING_PARAMS = new Set([
+  'cnvx', 'igsh', 'igshid', 'share_id', 'mibextid', 'fbclid', 'gclid',
+  'dclid', 'msclkid', 'twclid', 'utm_source', 'utm_medium',
+  'utm_campaign', 'utm_term', 'utm_content', 'utm_id', '_r',
+  'is_from_webapp', 'is_copy_url', 'is_from_copy_url', 'sender_device',
+  'sender_web_id', 'share_item_id', 'share_app_id', 'u_code', 'vid',
+  'referrer', 'referer', 'ref', 'source', 'si', 'feature',
+]);
+
+const SHORT_LINK_HOSTS = new Set(['vm.tiktok.com', 'vt.tiktok.com', 'fb.watch']);
+
+/* True for localhost, .local/.internal names and every non-routable IPv4 /
+ * IPv6 range. Applied to user-supplied URLs and to every redirect hop. */
+function isPrivateOrLocalHost(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.home')) return true;
+  if (host.includes(':')) {
+    // IPv6 literal (URL hostnames keep the brackets off).
+    if (host === '::1' || host === '::') return true;
+    const head = host.split(':')[0];
+    if (head.startsWith('fe8') || head.startsWith('fe9') || head.startsWith('fea') || head.startsWith('feb')) return true;
+    if (head.startsWith('fc') || head.startsWith('fd')) return true;
+    return false;
+  }
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!ipv4) return false;
+  const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function hostMatchesDomain(hostname, domains) {
+  const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+  return (domains || []).some((domain) => host === domain || host.endsWith('.' + domain));
+}
+
+function extractUrlCandidate(input) {
   const text = String(input || '').trim();
+  if (!text) return null;
   const match = text.match(/https?:\/\/[^\s<>"'`]+/i);
-  const candidate = match ? match[0].replace(/[)\],.;!?]+$/g, '') : text;
+  let candidate = match
+    ? match[0].replace(/[)\],.;!?]+$/g, '')
+    : text.replace(/[)\],.;!?]+$/g, '');
+  // Tolerate a bare "www.instagram.com/..." paste without a scheme.
+  if (!/^https?:\/\//i.test(candidate) && /^[\w.-]+\.[a-z]{2,}(?:[/?#]|$)/i.test(candidate)) {
+    candidate = 'https://' + candidate;
+  }
   let url;
   try {
     url = new URL(candidate);
@@ -745,11 +893,506 @@ function extractTikTokUrl(input) {
     return null;
   }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
-  const host = url.hostname.toLowerCase();
-  if (host !== 'tiktok.com' && !host.endsWith('.tiktok.com')) return null;
-  url.protocol = 'https:';
-  url.hash = '';
+  if (url.username || url.password) return null;
+  if (url.port && url.port !== '80' && url.port !== '443') return null;
+  if (isPrivateOrLocalHost(url.hostname)) return null;
   return url;
+}
+
+function socialInfo(platform, mediaType, originalUrl, canonicalUrl, mediaId, needsExpansion) {
+  return {
+    platform,
+    mediaType,
+    originalUrl,
+    normalizedUrl: canonicalUrl,
+    url: new URL(canonicalUrl),
+    mediaId: mediaId || null,
+    needsExpansion: Boolean(needsExpansion),
+  };
+}
+
+const IG_CODE_RE = /^[A-Za-z0-9_-]{5,}$/;
+
+function detectInstagramUrl(url, originalUrl) {
+  if (!isInstagramHost(url.hostname)) return null;
+  const segments = url.pathname.split('/').filter(Boolean);
+
+  // instagram.com/share/<...> short links carry no shortcode we can use
+  // directly; they must be expanded first.
+  if (segments[0] === 'share') {
+    const code = [...segments].reverse().find((seg) => IG_CODE_RE.test(seg)) || null;
+    const kind = segments.includes('reel') || segments.includes('reels') ? 'reel' : 'post';
+    return socialInfo(
+      'instagram', kind, originalUrl,
+      `https://www.instagram.com/share/${segments.slice(1).join('/')}/`,
+      code, true
+    );
+  }
+
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const kind = segments[i].toLowerCase();
+    const code = segments[i + 1];
+    if (!IG_CODE_RE.test(code)) continue;
+    if (kind === 'reel' || kind === 'reels') {
+      return socialInfo('instagram', 'reel', originalUrl, `https://www.instagram.com/reel/${code}/`, code, false);
+    }
+    if (kind === 'p') {
+      return socialInfo('instagram', 'post', originalUrl, `https://www.instagram.com/p/${code}/`, code, false);
+    }
+    if (kind === 'tv') {
+      return socialInfo('instagram', 'video', originalUrl, `https://www.instagram.com/tv/${code}/`, code, false);
+    }
+  }
+  return null;
+}
+
+function detectTikTokUrl(url, originalUrl) {
+  const host = String(url.hostname || '').toLowerCase();
+  if (!hostMatchesDomain(host, ['tiktok.com'])) return null;
+  const path = url.pathname;
+
+  // Short links: vm.tiktok.com/<code>, vt.tiktok.com/<code>, tiktok.com/t/<code>
+  const shortMatch =
+    path.match(/^\/t\/([A-Za-z0-9_-]{3,})\/?$/i) ||
+    path.match(/^\/(?:t\/)?([A-Za-z0-9_-]{3,})\/?$/i);
+  if (SHORT_LINK_HOSTS.has(host) || /^\/t\//i.test(path)) {
+    const code = shortMatch ? shortMatch[1] : null;
+    const canonical = SHORT_LINK_HOSTS.has(host)
+      ? `https://${host}/${code || ''}/`
+      : `https://www.tiktok.com/t/${code || ''}/`;
+    return socialInfo('tiktok', 'short_link', originalUrl, canonical, code, true);
+  }
+
+  const videoMatch = path.match(/@([^/]+)\/(video|photo)\/(\d{5,})/i) ||
+    path.match(/\/(video|photo)\/(\d{5,})/i);
+  if (videoMatch) {
+    const username = videoMatch.length === 4 ? videoMatch[1] : null;
+    const kind = videoMatch.length === 4 ? videoMatch[2] : videoMatch[1];
+    const id = videoMatch.length === 4 ? videoMatch[3] : videoMatch[2];
+    const prefix = username ? `/@${username}` : '';
+    return socialInfo(
+      'tiktok', kind.toLowerCase(), originalUrl,
+      `https://www.tiktok.com${prefix}/${kind.toLowerCase()}/${id}/`,
+      id, false
+    );
+  }
+
+  const mobileMatch = path.match(/^\/v\/(\d{5,})\.html$/i);
+  if (mobileMatch) {
+    return socialInfo('tiktok', 'video', originalUrl, `https://m.tiktok.com/v/${mobileMatch[1]}.html`, mobileMatch[1], false);
+  }
+  return null;
+}
+
+function detectFacebookUrl(url, originalUrl) {
+  const host = String(url.hostname || '').toLowerCase();
+  if (!hostMatchesDomain(host, ['facebook.com', 'fb.com', 'fb.watch', 'fb.me'])) return null;
+  const path = url.pathname;
+  const segments = path.split('/').filter(Boolean);
+
+  // Short / shared links must be expanded to learn the real video.
+  if (host === 'fb.watch' || segments[0] === 'share') {
+    const code = segments[segments.length - 1] || null;
+    const canonical = host === 'fb.watch' && segments[0] !== 'share'
+      ? `https://fb.watch/${code}/`
+      : `https://www.facebook.com/${segments.join('/')}/`;
+    return socialInfo('facebook', 'shared', originalUrl, canonical, null, true);
+  }
+
+  const reelMatch = path.match(/\/(?:reel|reels)\/(\d{5,})/i);
+  if (reelMatch) {
+    return socialInfo('facebook', 'reel', originalUrl, `https://www.facebook.com/reel/${reelMatch[1]}/`, reelMatch[1], false);
+  }
+
+  const watchId = url.searchParams.get('v') || url.searchParams.get('video_id');
+  if (/^\d{5,}$/.test(watchId || '')) {
+    return socialInfo('facebook', 'watch', originalUrl, `https://www.facebook.com/watch/?v=${watchId}`, watchId, false);
+  }
+
+  const videosMatch =
+    path.match(/^\/([^/]+)\/videos\/(\d{5,})/i) ||
+    path.match(/\/(?:videos|video)\/(\d{5,})/i);
+  if (videosMatch) {
+    const id = videosMatch[videosMatch.length - 1];
+    const owner = videosMatch.length === 3 ? videosMatch[1] : null;
+    const canonical = owner && !/^(watch|reel|videos)$/i.test(owner)
+      ? `https://www.facebook.com/${owner}/videos/${id}/`
+      : `https://www.facebook.com/watch/?v=${id}`;
+    return socialInfo('facebook', 'public_video', originalUrl, canonical, id, false);
+  }
+
+  const fbid = url.searchParams.get('fbid');
+  const photoMatch = path.match(/\/photos\/[^/]+\/(\d{5,})/i);
+  if ((fbid && /^\d{5,}$/.test(fbid)) || photoMatch) {
+    const id = photoMatch ? photoMatch[1] : fbid;
+    return socialInfo('facebook', 'photo', originalUrl, `https://www.facebook.com/photo/?fbid=${id}`, id, false);
+  }
+
+  const storyFbid = url.searchParams.get('story_fbid');
+  const postsMatch = path.match(/\/(?:posts|permalink)\/(\d{5,})/i);
+  if (storyFbid || postsMatch) {
+    const id = storyFbid || postsMatch[1];
+    const pageId = url.searchParams.get('id');
+    const canonical = /^[A-Za-z0-9_-]+$/.test(pageId || '')
+      ? `https://www.facebook.com/permalink.php?story_fbid=${id}&id=${pageId}`
+      : `https://www.facebook.com/posts/${id}/`;
+    return socialInfo('facebook', 'post', originalUrl, canonical, id, false);
+  }
+
+  // Generic fallback for other public facebook.com permalinks: keep the
+  // path, keep only essential identifier parameters (v / fbid /
+  // story_fbid / id), drop every tracking parameter.
+  const keep = new URL('https://www.facebook.com/');
+  keep.pathname = path.replace(/\/{2,}/g, '/');
+  for (const key of ['v', 'video_id', 'fbid', 'story_fbid', 'id']) {
+    const value = url.searchParams.get(key);
+    if (value && !TRACKING_PARAMS.has(key.toLowerCase())) keep.searchParams.set(key, value);
+  }
+  const mediaType = /photo/i.test(path) ? 'photo' : 'video';
+  return socialInfo(
+    'facebook', mediaType, originalUrl, keep.href,
+    extractFacebookId(url.href), false
+  );
+}
+
+function detectPinterestUrl(url, originalUrl) {
+  if (!isPinterestHost(url.hostname)) return null;
+  const host = String(url.hostname || '').toLowerCase();
+  const isShort = host === 'pin.it' || host.endsWith('.pin.it');
+  const id = extractPinId(url.href);
+  if (isShort) {
+    const segments = url.pathname.split('/').filter(Boolean);
+    const code = segments[0] || '';
+    return socialInfo(
+      'pinterest', 'pin', originalUrl,
+      `https://pin.it/${code}/`, id, true
+    );
+  }
+  if (!id) return null;
+  return socialInfo(
+    'pinterest', 'pin', originalUrl,
+    `https://www.pinterest.com/pin/${id}/`, id, false
+  );
+}
+
+function detectThreadsUrl(url, originalUrl) {
+  if (!isThreadsHost(url.hostname)) return null;
+  const code = extractThreadsCode(url.href);
+  if (!code) return null;
+  const path = url.pathname;
+  if (/\/share\//i.test(path)) {
+    return socialInfo(
+      'threads', 'post', originalUrl,
+      `https://www.threads.com/share/${code}/`, code, true
+    );
+  }
+  const userMatch = path.match(/\/@([^/?#]+)\/post\//i);
+  if (userMatch) {
+    return socialInfo(
+      'threads', 'post', originalUrl,
+      `https://www.threads.com/@${userMatch[1]}/post/${code}/`, code, false
+    );
+  }
+  if (/\/t\//i.test(path)) {
+    return socialInfo(
+      'threads', 'post', originalUrl,
+      `https://www.threads.com/t/${code}/`, code, true
+    );
+  }
+  return socialInfo(
+    'threads', 'post', originalUrl,
+    `https://www.threads.com/post/${code}/`, code, false
+  );
+}
+
+function detectVkUrl(url, originalUrl) {
+  if (!isVkHost(url.hostname)) return null;
+  const id = normalizeVkVideoId(url.href);
+  if (!id) return null;
+  const host = String(url.hostname || '').toLowerCase();
+  const isClip = /clip/i.test(url.pathname);
+  const canonicalHost = host === 'vkvideo.ru' ? 'vkvideo.ru' : 'vk.com';
+  return socialInfo(
+    'vk', isClip ? 'clip' : 'video', originalUrl,
+    `https://${canonicalHost}/${isClip ? 'clip' : 'video'}${id}`,
+    id, host === 'vk.me'
+  );
+}
+
+function detectVimeoUrl(url, originalUrl) {
+  if (!isVimeoHost(url.hostname)) return null;
+  const id = extractVimeoId(url.href);
+  if (!id) return null;
+  const hash = extractVimeoHash(url.href);
+  const canonical = `https://vimeo.com/${id}${hash ? `?h=${encodeURIComponent(hash)}` : ''}`;
+  return socialInfo('vimeo', 'video', originalUrl, canonical, id, false);
+}
+
+function detectDailymotionUrl(url, originalUrl) {
+  if (!isDailymotionHost(url.hostname)) return null;
+  const id = extractDailymotionId(url.href);
+  if (!id) return null;
+  const host = String(url.hostname || '').toLowerCase();
+  if (host === 'dai.ly' || host.endsWith('.dai.ly')) {
+    return socialInfo(
+      'dailymotion', 'video', originalUrl,
+      `https://dai.ly/${id}/`, id, true
+    );
+  }
+  return socialInfo(
+    'dailymotion', 'video', originalUrl,
+    `https://www.dailymotion.com/video/${id}`, id, false
+  );
+}
+
+function normalizeSocialUrl(input, expectedPlatform) {
+  const parsed = extractUrlCandidate(input);
+  if (!parsed) return null;
+  const originalUrl = parsed.href;
+  parsed.protocol = 'https:';
+  parsed.hash = '';
+
+  const info =
+    detectInstagramUrl(parsed, originalUrl) ||
+    detectTikTokUrl(parsed, originalUrl) ||
+    detectFacebookUrl(parsed, originalUrl) ||
+    detectPinterestUrl(parsed, originalUrl) ||
+    detectThreadsUrl(parsed, originalUrl) ||
+    detectVkUrl(parsed, originalUrl) ||
+    detectVimeoUrl(parsed, originalUrl) ||
+    detectDailymotionUrl(parsed, originalUrl);
+  if (!info) return null;
+  if (expectedPlatform && info.platform !== expectedPlatform) return null;
+  return info;
+}
+
+// Backwards-friendly alias: platform detection == normalization result.
+function detectSocialPlatform(input, expectedPlatform) {
+  return normalizeSocialUrl(input, expectedPlatform);
+}
+
+function approvedSocialHosts(platform) {
+  if (platform === 'tiktok') return ['tiktok.com'];
+  if (platform === 'instagram') return ['instagram.com', 'instagr.am'];
+  if (platform === 'facebook') return ['facebook.com', 'fb.com', 'fb.watch', 'fb.me'];
+  if (platform === 'pinterest') return PINTEREST_HOSTS;
+  if (platform === 'threads') return ['threads.com', 'threads.net'];
+  if (platform === 'vk') return ['vk.com', 'vkvideo.ru', 'vk.me'];
+  if (platform === 'vimeo') return ['vimeo.com'];
+  if (platform === 'dailymotion') return ['dailymotion.com', 'dai.ly'];
+  return [];
+}
+
+function assertSafeSocialUrl(url, platform) {
+  if (url.protocol !== 'https:') {
+    throw new ApiError(502, 'That link redirected somewhere we cannot follow safely.', 'UNSAFE_REDIRECT');
+  }
+  if (url.username || url.password || isPrivateOrLocalHost(url.hostname)) {
+    throw new ApiError(502, 'That link redirected somewhere we cannot follow safely.', 'UNSAFE_REDIRECT');
+  }
+  if (!hostMatchesDomain(url.hostname, approvedSocialHosts(platform))) {
+    throw new ApiError(502, 'That short link did not lead to a supported social media page.', 'UNSAFE_REDIRECT');
+  }
+}
+
+async function cancelResponseBody(res) {
+  try {
+    if (res && res.body) await res.body.cancel();
+  } catch {
+    /* already consumed or closed */
+  }
+}
+
+/*
+ * Expand a short link by following redirects manually. Every hop is
+ * re-validated, the hop count and per-hop timeout are capped, and bodies
+ * are cancelled instead of downloaded. Returns a fresh normalized info
+ * object for the final canonical URL (originalUrl is preserved).
+ */
+async function expandSocialShortLink(info, options = {}) {
+  if (!info || !info.needsExpansion) return info;
+  const timeoutMs = options.timeoutMs || EXPAND_TIMEOUT_MS;
+  let current = new URL(info.normalizedUrl);
+
+  for (let hop = 0; hop <= MAX_SHORT_LINK_REDIRECTS; hop += 1) {
+    assertSafeSocialUrl(current, info.platform);
+    let res;
+    try {
+      res = await fetch(current, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'user-agent': DESKTOP_UA,
+          accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'accept-language': 'en-US,en;q=0.9',
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      throw new ApiError(
+        502,
+        'Could not expand that short link. Paste the full link from the app and try again.',
+        'LINK_EXPANSION_FAILED'
+      );
+    }
+
+    const isRedirect = [301, 302, 303, 307, 308].includes(res.status);
+    const location = res.headers.get('location');
+    await cancelResponseBody(res);
+    if (!isRedirect || !location) break;
+    if (hop === MAX_SHORT_LINK_REDIRECTS) {
+      throw new ApiError(
+        502,
+        'That short link kept redirecting. Paste the full link from the app and try again.',
+        'LINK_EXPANSION_FAILED'
+      );
+    }
+    let next;
+    try {
+      next = new URL(location, current);
+    } catch {
+      throw new ApiError(502, 'That short link returned an invalid destination.', 'LINK_EXPANSION_FAILED');
+    }
+    next.protocol = 'https:';
+    next.hash = '';
+    assertSafeSocialUrl(next, info.platform);
+    current = next;
+  }
+
+  const expanded = normalizeSocialUrl(current.href, info.platform);
+  if (!expanded) {
+    // The redirect landed on a valid platform page our strict patterns do
+    // not recognize (for example an Instagram profile page). Hand the
+    // canonical URL back untouched; the native resolver will produce the
+    // final, specific error if it cannot use it.
+    return {
+      ...info,
+      normalizedUrl: current.href,
+      url: current,
+      mediaType: info.mediaType === 'short_link' || info.mediaType === 'shared' ? 'video' : info.mediaType,
+      needsExpansion: false,
+    };
+  }
+  expanded.originalUrl = info.originalUrl;
+  console.log(
+    `[resolve] expanded ${info.platform} short link -> ${expanded.normalizedUrl} (mediaType=${expanded.mediaType})`
+  );
+  return expanded;
+}
+
+// Expansion is best-effort at the handler layer: if it fails, the native
+// resolvers (which follow redirects themselves) still get a chance with
+// the original normalized URL instead of a hard failure.
+async function expandSocialInfoSafely(info, label) {
+  try {
+    return await expandSocialShortLink(info);
+  } catch (error) {
+    console.warn(`[${label}] short-link expansion failed, continuing with original link:`, error.message);
+    return info;
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Limited retries with exponential backoff for transient third-party
+// failures. `fn` decides which errors are retryable by rethrowing them;
+// attempts are capped so a struggling service is never hammered.
+async function withLimitedRetries(label, fn, options = {}) {
+  const attempts = Math.max(1, Math.min(Number(options.attempts) || 2, 3));
+  const baseDelayMs = Math.max(0, Number(options.baseDelayMs) || 500);
+  let lastError = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await fn(attempt);
+    } catch (error) {
+      lastError = error;
+      // Paid/permissioned provider failures (bad key, invalid URL, no
+      // permission) must never be retried — that would waste credits and
+      // hammer the service. Transient network/5xx errors still retry.
+      if (error && error.noRetry) throw error;
+      if (attempt >= attempts - 1) throw error;
+      const delay = baseDelayMs * 2 ** attempt + Math.floor(Math.random() * 250);
+      console.warn(`[${label}] attempt ${attempt + 1} failed (${error.message}); retrying in ${delay}ms`);
+      await sleep(delay);
+    }
+  }
+  throw lastError;
+}
+
+const serviceInFlight = {
+  snapsave: 0, fbdownloader: 0, tikwm: 0, generic: 0,
+  getinsaver: 0, interapi: 0, easydown: 0, vimeoapi: 0, dailymotionapi: 0, vkapi: 0,
+};
+const SERVICE_CONCURRENCY = {
+  snapsave: 4, fbdownloader: 4, tikwm: 6, generic: 4,
+  getinsaver: 4, interapi: 4, easydown: 4, vimeoapi: 4, dailymotionapi: 4, vkapi: 4,
+};
+
+function acquireServiceSlot(service) {
+  const max = SERVICE_CONCURRENCY[service] || 4;
+  if ((serviceInFlight[service] || 0) >= max) return false;
+  serviceInFlight[service] = (serviceInFlight[service] || 0) + 1;
+  return true;
+}
+
+function releaseServiceSlot(service) {
+  serviceInFlight[service] = Math.max(0, (serviceInFlight[service] || 0) - 1);
+}
+
+// Short-lived cache of successful resolutions only. Failures and private
+// content are never stored, and media-token URLs stay fresh because the
+// TTL is far shorter than the tokens' own expiry.
+function getResolveCache(key) {
+  const cached = resolveResultCache.get(key);
+  if (!cached) return null;
+  if (Date.now() - cached.at > RESOLVE_CACHE_TTL_MS) {
+    resolveResultCache.delete(key);
+    return null;
+  }
+  return cached.data;
+}
+
+function setResolveCache(key, data) {
+  if (!RESOLVE_CACHE_TTL_MS) return;
+  if (resolveResultCache.size >= RESOLVE_CACHE_LIMIT) {
+    const oldest = resolveResultCache.keys().next().value;
+    if (oldest) resolveResultCache.delete(oldest);
+  }
+  resolveResultCache.set(key, { at: Date.now(), data });
+}
+
+function logResolution(fields) {
+  const parts = [
+    `platform=${fields.platform || 'unknown'}`,
+    `mediaType=${fields.mediaType || 'unknown'}`,
+    `service=${fields.service || 'unknown'}`,
+    `status=${fields.status || 'unknown'}`,
+    `durationMs=${fields.durationMs || 0}`,
+  ];
+  if (fields.errorCategory) parts.push(`error=${fields.errorCategory}`);
+  console.log(`[resolve] ${parts.join(' ')}`);
+}
+
+/* ------------------------------------------------------------------ */
+/* TikTok resolving                                                    */
+/* ------------------------------------------------------------------ */
+
+function extractTikTokUrl(input) {
+  // Delegates to the centralized normalizer: share text is unwrapped,
+  // tracking parameters are stripped, and short-link hosts are kept
+  // intact for later expansion. Returns a URL object (or null) exactly
+  // like the previous implementation.
+  const info = normalizeSocialUrl(input, 'tiktok');
+  if (info) return info.url;
+  // Legacy permissive fallback: any other tiktok.com page is still handed
+  // to the resolver, which reports the specific problem.
+  const parsed = extractUrlCandidate(input);
+  if (!parsed || !hostMatchesDomain(parsed.hostname, ['tiktok.com'])) return null;
+  parsed.protocol = 'https:';
+  parsed.hash = '';
+  return parsed;
 }
 
 function extractVideoId(value) {
@@ -959,6 +1602,455 @@ function mediaProxy(urlOrUrls, options = {}) {
 function toCount(value) {
   const n = Number(value);
   return Number.isFinite(n) ? n : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* yt-dlp fallback                                                     */
+/* ------------------------------------------------------------------ */
+
+function isHlsUrl(value) {
+  const text = String(value || '').toLowerCase();
+  return text.includes('.m3u8') || text.includes('mpegurl');
+}
+
+function isAllowedYtDlpMediaUrl(value) {
+  try {
+    const url = new URL(String(value || ''));
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+    if (isHlsUrl(url.href)) return false;
+    return isAllowedMediaHost(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isDirectYtDlpFormat(format) {
+  if (!format || typeof format !== 'object') return false;
+  if (!isAllowedYtDlpMediaUrl(format.url)) return false;
+  if (/m3u8|dash/i.test(String(format.protocol || ''))) return false;
+  const ext = String(format.ext || extensionFromUrl(format.url, ''))
+    .toLowerCase()
+    .replace(/^\./, '');
+  return ['mp4', 'webm', 'mov', 'm4v'].includes(ext);
+}
+
+function ytDlpCodecRank(format) {
+  const codec = String(format.vcodec || '').toLowerCase();
+  if (/^(avc|h264)/.test(codec)) return 5000;
+  if (/^(vp0?9|vp9)/.test(codec)) return 1000;
+  if (/^av01/.test(codec)) return 0;
+  if (/hevc|hvc1|hev1|bytevc1|h265/.test(codec)) return -5000;
+  return 0;
+}
+
+function ytDlpFormatRank(format, topLevel) {
+  const combined =
+    String(format.vcodec || '') !== 'none' &&
+    String(format.acodec || '') !== 'none';
+  const resolution = Math.max(
+    Number(format.width) || 0,
+    Number(format.height) || 0
+  );
+  const tbr = Number(format.tbr) || Number(format.abr) || 0;
+  const watermarked =
+    /(^|[-_])download($|[-_])/i.test(String(format.format_id || '')) ||
+    /watermark/i.test(String(format.format_note || ''));
+  return (
+    (topLevel ? 100_000 : 0) +
+    (combined ? 10_000 : 0) +
+    ytDlpCodecRank(format) +
+    Math.min(resolution, 2160) * 4 +
+    tbr / 1000 -
+    (watermarked ? 5000 : 0)
+  );
+}
+
+function pickYtDlpVideoFormat(info) {
+  if (!info || typeof info !== 'object') return null;
+
+  const candidates = [];
+  if (isDirectYtDlpFormat(info)) {
+    candidates.push({ format: info, topLevel: true });
+  }
+  for (const format of Array.isArray(info.formats) ? info.formats : []) {
+    if (isDirectYtDlpFormat(format)) {
+      candidates.push({ format, topLevel: false });
+    }
+  }
+
+  if (!candidates.length && Array.isArray(info.entries)) {
+    for (const entry of info.entries) {
+      const nested = pickYtDlpVideoFormat(entry);
+      if (nested) return nested;
+    }
+  }
+
+  candidates.sort(
+    (a, b) =>
+      ytDlpFormatRank(b.format, b.topLevel) -
+      ytDlpFormatRank(a.format, a.topLevel)
+  );
+  return candidates.length ? candidates[0] : null;
+}
+
+function pickYtDlpVideo(info) {
+  const candidate = pickYtDlpVideoFormat(info);
+  return candidate ? candidate.format.url : null;
+}
+
+function pickYtDlpAudioFormat(info) {
+  if (!info || typeof info !== 'object') return null;
+  const formats = Array.isArray(info.formats) ? info.formats : [];
+  const candidates = formats.filter((format) => {
+    if (!format || !isAllowedYtDlpMediaUrl(format.url)) return false;
+    if (String(format.vcodec || '').toLowerCase() !== 'none') return false;
+    if (String(format.acodec || '').toLowerCase() === 'none') return false;
+    const ext = String(format.ext || '')
+      .toLowerCase()
+      .replace(/^\./, '');
+    return ['m4a', 'mp3', 'aac', 'ogg', 'opus', 'webm', 'mp4'].includes(ext);
+  });
+  candidates.sort((a, b) => {
+    const aRank = (Number(a.abr) || 0) + (Number(a.tbr) || 0);
+    const bRank = (Number(b.abr) || 0) + (Number(b.tbr) || 0);
+    return bRank - aRank;
+  });
+  return candidates.length ? candidates[0] : null;
+}
+
+function pickYtDlpAudio(info) {
+  const format = pickYtDlpAudioFormat(info);
+  return format ? format.url : null;
+}
+
+function pruneYtDlpMedia(now = Date.now()) {
+  for (const [token, entry] of ytDlpMedia) {
+    if (now - entry.at > YT_DLP_MEDIA_TTL_MS) ytDlpMedia.delete(token);
+  }
+  while (ytDlpMedia.size > YT_DLP_MEDIA_LIMIT) {
+    const oldest = ytDlpMedia.keys().next().value;
+    if (!oldest) break;
+    ytDlpMedia.delete(oldest);
+  }
+}
+
+function storeYtDlpMedia(entry) {
+  pruneYtDlpMedia();
+  const token = crypto.randomBytes(18).toString('base64url');
+  ytDlpMedia.set(token, { at: Date.now(), ...entry });
+  return token;
+}
+
+function getYtDlpMedia(token) {
+  const entry = ytDlpMedia.get(String(token || ''));
+  if (!entry) return null;
+  if (Date.now() - entry.at > YT_DLP_MEDIA_TTL_MS) {
+    ytDlpMedia.delete(String(token));
+    return null;
+  }
+  return entry;
+}
+
+function pickYtDlpThumbnail(info) {
+  if (!info || typeof info !== 'object') return null;
+  const candidates = [];
+  if (info.thumbnail) {
+    candidates.push({
+      url: info.thumbnail,
+      width: Number(info.thumbnail_width) || 0,
+      height: Number(info.thumbnail_height) || 0,
+    });
+  }
+  for (const thumbnail of Array.isArray(info.thumbnails)
+    ? info.thumbnails
+    : []) {
+    if (thumbnail && thumbnail.url) {
+      candidates.push({
+        url: thumbnail.url,
+        width: Number(thumbnail.width) || 0,
+        height: Number(thumbnail.height) || 0,
+      });
+    }
+  }
+  const allowed = candidates.filter((item) =>
+    isAllowedYtDlpMediaUrl(item.url)
+  );
+  allowed.sort((a, b) => b.width * b.height - a.width * a.height);
+  return allowed.length ? allowed[0].url : null;
+}
+
+function mapYtDlpInfo(info, source, inputUrl) {
+  const media =
+    info &&
+    info._type === 'playlist' &&
+    Array.isArray(info.entries) &&
+    info.entries.length
+      ? info.entries.find((entry) => pickYtDlpVideoFormat(entry)) ||
+        info.entries[0]
+      : info;
+
+  const videoFormat = pickYtDlpVideoFormat(media);
+  if (!videoFormat) return null;
+
+  const id = String(media.id || '');
+  const rawUsername = String(
+    media.uploader ||
+      media.channel ||
+      media.creator ||
+      media.uploader_id ||
+      media.channel_id ||
+      media.creator_id ||
+      source
+  ).replace(/^@/, '');
+  const username = rawUsername || source;
+  const nickname = String(
+    media.uploader || media.channel || media.creator || username
+  );
+  const base =
+    sanitizeFilename(`${username}-${id || 'video'}`) || `${source}-video`;
+  const title = String(media.title || media.description || '').trim();
+  const audioFormat = pickYtDlpAudioFormat(media);
+  const coverUrl = pickYtDlpThumbnail(media);
+  const sourceUrl = media.webpage_url || inputUrl;
+
+  const videoExt = String(
+    videoFormat.format.ext || extensionFromUrl(videoFormat.format.url, '.mp4')
+  )
+    .toLowerCase()
+    .replace(/^\./, '');
+  const videoName = `${base}.${videoExt || 'mp4'}`;
+  const videoToken = storeYtDlpMedia({
+    inputUrl: sourceUrl,
+    formatId: String(videoFormat.format.format_id || ''),
+    ext: videoExt || 'mp4',
+    filename: videoName,
+  });
+
+  let audio = null;
+  if (audioFormat) {
+    const audioExt = String(
+      audioFormat.ext || extensionFromUrl(audioFormat.url, '.m4a')
+    )
+      .toLowerCase()
+      .replace(/^\./, '');
+    const audioName = `${base}-audio.${audioExt || 'm4a'}`;
+    const audioToken = storeYtDlpMedia({
+      inputUrl: sourceUrl,
+      formatId: String(audioFormat.format_id || ''),
+      ext: audioExt || 'm4a',
+      filename: audioName,
+    });
+    audio = {
+      url: `/api/ytdlp/media?t=${audioToken}`,
+      download:
+        `/api/ytdlp/media?t=${audioToken}&dl=1&fn=` +
+        encodeURIComponent(audioName),
+      title: '',
+    };
+  }
+
+  return {
+    ok: true,
+    source,
+    engine: 'ytdlp',
+    id,
+    type: 'video',
+    title,
+    description: String(media.description || '').trim(),
+    createdAt:
+      Number(media.timestamp || media.release_timestamp) || null,
+    duration: Number(media.duration) || null,
+    author: {
+      username,
+      nickname,
+      avatar: null,
+      verified: false,
+    },
+    stats: {
+      plays: toCount(media.view_count),
+      likes: toCount(media.like_count),
+      comments: toCount(media.comment_count),
+      shares: toCount(media.repost_count),
+    },
+    cover: coverUrl ? mediaProxy(coverUrl) : null,
+    video: {
+      url: `/api/ytdlp/media?t=${videoToken}`,
+      download:
+        `/api/ytdlp/media?t=${videoToken}&dl=1&fn=` +
+        encodeURIComponent(videoName),
+    },
+    audio,
+    images: [],
+    permalink: sourceUrl,
+  };
+}
+
+function runYtDlp(inputUrl) {
+  return new Promise((resolve, reject) => {
+    if (!YT_DLP_PATH) {
+      reject(new Error('yt-dlp is not configured'));
+      return;
+    }
+    if (ytDlpInFlight >= YT_DLP_MAX_CONCURRENT) {
+      reject(new Error('yt-dlp is busy'));
+      return;
+    }
+
+    ytDlpInFlight += 1;
+
+    const args = [
+      '--ignore-config',
+      '--dump-single-json',
+      '--no-playlist',
+      '--skip-download',
+      '--no-warnings',
+      '--no-progress',
+      '--no-colors',
+      '--no-cache-dir',
+      '--socket-timeout',
+      '15',
+      '--retries',
+      '1',
+      '--extractor-retries',
+      '1',
+    ];
+    if (YT_DLP_COOKIES) args.push('--cookies', YT_DLP_COOKIES);
+    args.push(inputUrl);
+
+    let child;
+    try {
+      child = spawn(YT_DLP_PATH, args, {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      ytDlpInFlight = Math.max(0, ytDlpInFlight - 1);
+      reject(new Error(`Could not start ${YT_DLP_PATH}: ${error.message}`));
+      return;
+    }
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ytDlpInFlight = Math.max(0, ytDlpInFlight - 1);
+      if (error) reject(error);
+      else resolve(value);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        /* already gone */
+      }
+      finish(new Error('yt-dlp timed out'));
+    }, YT_DLP_TIMEOUT_MS);
+    timer.unref();
+
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length >= YT_DLP_MAX_OUTPUT) {
+        try {
+          child.kill();
+        } catch {
+          /* already gone */
+        }
+        finish(new Error('yt-dlp returned too much data'));
+        return;
+      }
+      stdout += chunk.toString('utf8');
+    });
+
+    child.stderr.on('data', (chunk) => {
+      stderr = (stderr + chunk.toString('utf8')).slice(-4000);
+    });
+
+    child.on('error', (error) => {
+      finish(new Error(`Could not start ${YT_DLP_PATH}: ${error.message}`));
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      if (code !== 0) {
+        const detail =
+          stderr
+            .trim()
+            .split('\n')
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .pop() || '';
+        finish(
+          new Error(
+            `yt-dlp exited with code ${code}${
+              detail ? `: ${detail.slice(0, 300)}` : ''
+            }`
+          )
+        );
+        return;
+      }
+
+      const start = stdout.indexOf('{');
+      const end = stdout.lastIndexOf('}');
+      if (start < 0 || end <= start) {
+        finish(new Error('yt-dlp returned no JSON'));
+        return;
+      }
+      try {
+        finish(null, JSON.parse(stdout.slice(start, end + 1)));
+      } catch {
+        finish(new Error('yt-dlp returned invalid JSON'));
+      }
+    });
+  });
+}
+
+function getYtDlpCache(key) {
+  const cached = ytDlpCache.get(key);
+  if (!cached) return null;
+  if (Date.now() - cached.at > YT_DLP_CACHE_TTL_MS) {
+    ytDlpCache.delete(key);
+    return null;
+  }
+  return cached.data;
+}
+
+function setYtDlpCache(key, data) {
+  if (ytDlpCache.size >= YT_DLP_CACHE_LIMIT) {
+    const oldest = ytDlpCache.keys().next().value;
+    if (oldest) ytDlpCache.delete(oldest);
+  }
+  ytDlpCache.set(key, { at: Date.now(), data });
+}
+
+async function resolveViaYtDlp(source, inputUrl) {
+  const key = `${source}:${inputUrl}`;
+  const cached = getYtDlpCache(key);
+  if (cached) return cached;
+
+  const started = Date.now();
+  const info = await runYtDlp(inputUrl);
+  const data = mapYtDlpInfo(info, source, inputUrl);
+  if (!data) {
+    throw new Error('yt-dlp did not return a downloadable MP4');
+  }
+  setYtDlpCache(key, data);
+  console.log(
+    `[ytdlp] resolved ${source} in ${Date.now() - started}ms: ${inputUrl}`
+  );
+  return data;
+}
+
+async function tryYtDlpFallback(source, inputUrl, label) {
+  try {
+    return await resolveViaYtDlp(source, inputUrl);
+  } catch (error) {
+    console.warn(`[${label}] yt-dlp fallback failed:`, error.message);
+    return null;
+  }
 }
 
 function mapTikTokItem(item, id) {
@@ -1217,6 +2309,1178 @@ async function resolveViaTikwm(inputUrl) {
       }),
     })),
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* Third-party fallback services                                       */
+/* ------------------------------------------------------------------ */
+/*
+ * Order everywhere is: native resolver -> platform-specific public
+ * service (TikWM for TikTok, FBDownloader for Facebook, SnapSave for
+ * Instagram/Facebook/TikTok) -> optional operator-configured generic
+ * JSON API -> yt-dlp. Nothing here invents media URLs: every returned
+ * link comes from an actual service response and must pass the media
+ * host allow-list before it is proxied.
+ */
+
+// SnapSave answers with Dean-Edwards-packed JavaScript. Decoding it with
+// a local re-implementation of the packer (never eval) turns the response
+// back into the HTML the site would inject into the page.
+function unpackPackedScript(packed, dictRaw, offset, base) {
+  const alphabet = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/';
+  let result = '';
+  let i = 0;
+  const dict = String(dictRaw || '');
+  const delimiter = dict[base];
+  if (!delimiter) return packed;
+  const decodeToken = (token) => {
+    const digits = alphabet.slice(0, base);
+    const outDigits = alphabet.slice(0, 10);
+    let value = 0;
+    const reversed = token.split('').reverse();
+    for (let c = 0; c < reversed.length; c += 1) {
+      const idx = digits.indexOf(reversed[c]);
+      if (idx !== -1) value += idx * Math.pow(base, c);
+    }
+    let k = '';
+    while (value > 0) {
+      k = outDigits[value % 10] + k;
+      value = Math.floor(value / 10);
+    }
+    return k || '0';
+  };
+  while (i < packed.length) {
+    let token = '';
+    while (i < packed.length && packed[i] !== delimiter) {
+      token += packed[i];
+      i += 1;
+    }
+    i += 1; // skip delimiter
+    let replaced = token;
+    for (let j = 0; j < dict.length; j += 1) {
+      replaced = replaced.split(dict[j]).join(String(j));
+    }
+    result += String.fromCharCode(Number(decodeToken(replaced)) - offset);
+  }
+  return result;
+}
+
+function decodeSnapSaveResponse(text) {
+  const source = String(text || '');
+  if (source.length > 2 * 1024 * 1024) {
+    throw new ApiError(502, 'The downloader service returned an unexpected response.', 'SERVICE_ERROR');
+  }
+  const pattern =
+    /\(\s*"((?:\\.|[^"\\])*)"\s*,\s*(\d+)\s*,\s*"((?:\\.|[^"\\])*)"\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*-?\d+\s*)?\)\s*\)/g;
+  let decoded = '';
+  let match;
+  let found = false;
+  while ((match = pattern.exec(source))) {
+    try {
+      const packed = JSON.parse('"' + match[1].replace(/"/g, '\\"') + '"');
+      const dict = JSON.parse('"' + match[3].replace(/"/g, '\\"') + '"');
+      decoded += unpackPackedScript(packed, dict, Number(match[4]), Number(match[5]));
+      found = true;
+    } catch {
+      /* not a packer block we understand; fall through to raw HTML */
+    }
+  }
+  const output = found ? decoded : source;
+  if (output.length > 5 * 1024 * 1024) {
+    throw new ApiError(502, 'The downloader service returned an unexpected response.', 'SERVICE_ERROR');
+  }
+  // The packed payload is Latin-1 friendly; SnapSave wraps it in
+  // decodeURIComponent(escape(...)) client-side. Mirror that safely.
+  try {
+    return decodeURIComponent(escape(output));
+  } catch {
+    return output;
+  }
+}
+
+function stripHtmlTags(html) {
+  return decodeHtmlEntities(String(html || '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+function parseDownloadAnchors(html) {
+  const anchors = [];
+  const pattern = /<a\b[^>]*href\s*=\s*(["'])([\s\S]*?)\1[^>]*>([\s\S]*?)<\/a>/gi;
+  let match;
+  while ((match = pattern.exec(String(html || '')))) {
+    const href = decodeHtmlEntities(match[2]).trim();
+    let url;
+    try {
+      url = new URL(href);
+    } catch {
+      continue;
+    }
+    if (url.protocol !== 'https:') continue;
+    if (!isAllowedMediaHost(url.hostname)) continue;
+    anchors.push({ url: href, label: stripHtmlTags(match[3]) });
+  }
+  return anchors;
+}
+
+function classifyDownloadAnchor(anchor) {
+  const target = `${anchor.url} ${anchor.label}`.toLowerCase();
+  const imageLike = /\.(jpe?g|png|webp|gif|avif)(?:[?&#]|$)/.test(target) ||
+    /\b(photo|image|picture)\b/.test(target);
+  const qualityMatch = target.match(/(\d{3,4})p/) || target.match(/\b(hd|sd)\b/);
+  const quality = qualityMatch ? (qualityMatch[1] && /\d/.test(qualityMatch[1]) ? `${qualityMatch[1]}p` : qualityMatch[1].toUpperCase()) : '';
+  let format = '';
+  try {
+    format = (path.extname(new URL(anchor.url).pathname) || '').replace(/^\./, '').toLowerCase();
+  } catch {
+    /* ignore */
+  }
+  if (!format) format = imageLike ? 'jpg' : 'mp4';
+  return { ...anchor, type: imageLike ? 'image' : 'video', quality, format };
+}
+
+function qualityScore(quality) {
+  const match = String(quality || '').match(/(\d{3,4})/);
+  if (match) return Number(match[1]);
+  if (/hd/i.test(quality || '')) return 720;
+  if (/sd/i.test(quality || '')) return 360;
+  return 0;
+}
+
+// Build the exact legacy payload shape the existing frontend renders,
+// from a flat list of classified downloads returned by a third party.
+function mapThirdPartyDownloads(downloads, platform, title, coverUrl, options = {}) {
+  const videos = downloads.filter((d) => d.type === 'video');
+  const audios = downloads.filter((d) => d.type === 'audio');
+  const visual = downloads.filter((d) => d.type !== 'audio');
+  videos.sort((a, b) => qualityScore(b.quality) - qualityScore(a.quality));
+  const engine =
+    options.engine || (platform === 'facebook' ? 'fbdownloader' : 'snapsave');
+  const audioPayload = (base) =>
+    audios.length
+      ? {
+          url: mediaProxy(audios[0].url),
+          download: mediaProxy(audios[0].url, {
+            download: true,
+            filename: `${base}-audio.${audios[0].format || 'm4a'}`,
+          }),
+          title: '',
+        }
+      : null;
+
+  const base = sanitizeFilename(`${platform}-media`) || `${platform}-media`;
+  const makeVideo = () => {
+    const primary = videos[0];
+    return {
+      url: mediaProxy(videos.map((v) => v.url)),
+      download: mediaProxy(videos.map((v) => v.url), { download: true, filename: `${base}.mp4` }),
+      qualities: videos.map((v) => ({
+        quality: v.quality || (videos.indexOf(v) === 0 ? 'Best' : ''),
+        url: mediaProxy(v.url),
+        download: mediaProxy(v.url, { download: true, filename: `${base}.mp4` }),
+      })),
+    };
+  };
+
+  if (videos.length && visual.length === videos.length) {
+    // Single-video post (optionally several qualities of the same clip).
+    return {
+      ok: true,
+      source: 'fallback',
+      engine,
+      id: '',
+      type: 'video',
+      title: String(title || '').trim(),
+      createdAt: null,
+      duration: null,
+      author: { username: platform, nickname: `${platform} creator`, avatar: null, verified: false },
+      stats: { plays: 0, likes: 0, comments: 0, shares: 0 },
+      cover: coverUrl ? mediaProxy(coverUrl) : null,
+      video: makeVideo(),
+      audio: audioPayload(base),
+      images: [],
+    };
+  }
+
+  const images = visual.map((item, index) => {
+    if (item.type === 'video') {
+      return {
+        kind: 'video',
+        url: mediaProxy(item.url),
+        poster: coverUrl ? mediaProxy(coverUrl) : null,
+        source: item.url,
+        download: mediaProxy(item.url, {
+          download: true,
+          filename: `${base}-${index + 1}.mp4`,
+        }),
+      };
+    }
+    return {
+      kind: 'image',
+      url: mediaProxy(item.url),
+      source: item.url,
+      download: mediaProxy(item.url, {
+        download: true,
+        filename: `${base}-${index + 1}${item.format ? '.' + item.format : '.jpg'}`,
+      }),
+    };
+  });
+
+  return {
+    ok: true,
+    source: 'fallback',
+    engine,
+    id: '',
+    type: 'photos',
+    title: String(title || '').trim(),
+    createdAt: null,
+    duration: null,
+    author: { username: platform, nickname: `${platform} creator`, avatar: null, verified: false },
+    stats: { plays: 0, likes: 0, comments: 0, shares: 0 },
+    cover: coverUrl ? mediaProxy(coverUrl) : images[0] ? images[0].url : null,
+    video: null,
+    audio: audioPayload(base),
+    images,
+  };
+}
+
+const SNAPSAVE_REFERERS = {
+  instagram: 'https://snapsave.app/download-video-instagram',
+  facebook: 'https://snapsave.app/',
+  tiktok: 'https://snapsave.app/download-video-tiktok',
+};
+
+async function resolveViaSnapSave(normalizedUrl, platform) {
+  if (!acquireServiceSlot('snapsave')) {
+    throw new ApiError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY');
+  }
+  try {
+    return await withLimitedRetries('snapsave', async () => {
+      const referer = SNAPSAVE_REFERERS[platform] || 'https://snapsave.app/';
+      const body = new URLSearchParams({ url: normalizedUrl });
+      const res = await fetch('https://snapsave.app/action.php?lang=en', {
+        method: 'POST',
+        headers: {
+          'user-agent': DESKTOP_UA,
+          accept: '*/*',
+          'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          origin: 'https://snapsave.app',
+          referer,
+        },
+        body,
+        signal: AbortSignal.timeout(SNAPSAVE_TIMEOUT_MS),
+      });
+      const text = await res.text();
+      if (res.status === 429 || res.status >= 500) {
+        throw new ApiError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY');
+      }
+      if (!res.ok) {
+        throw new ApiError(502, 'The downloader service could not fetch this media.', 'SERVICE_ERROR');
+      }
+      const decoded = decodeSnapSaveResponse(text);
+      const anchors = parseDownloadAnchors(decoded).map(classifyDownloadAnchor);
+      const coverMatch = decoded.match(/<img\b[^>]*src\s*=\s*(["'])([\s\S]*?)\1/i);
+      let coverUrl = null;
+      if (coverMatch) {
+        const candidate = decodeHtmlEntities(coverMatch[2]).trim();
+        try {
+          const parsed = new URL(candidate);
+          if (parsed.protocol === 'https:' && isAllowedMediaHost(parsed.hostname)) coverUrl = candidate;
+        } catch {
+          /* ignore */
+        }
+      }
+      const titleMatch = decoded.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
+      const title = titleMatch ? stripHtmlTags(titleMatch[1]) : '';
+      const unique = anchors.filter(
+        (item, index, all) => all.findIndex((other) => other.url === item.url && other.type === item.type) === index
+      );
+      if (!unique.length) {
+        if (/unable to connect|error_api|could not fetch|invalid url/i.test(decoded)) {
+          throw new ApiError(
+            502,
+            'The downloader service could not access this media. It may be private, deleted, or require login.',
+            'SERVICE_ERROR'
+          );
+        }
+        throw new ApiError(502, 'No downloadable media was returned for this link.', 'NO_MEDIA');
+      }
+      const data = mapThirdPartyDownloads(unique, platform, title, coverUrl);
+      console.log(`[snapsave] resolved ${platform} media (${unique.length} item(s)): ${normalizedUrl}`);
+      return data;
+    }, { attempts: 2, baseDelayMs: 700 });
+  } finally {
+    releaseServiceSlot('snapsave');
+  }
+}
+
+let fbDownloaderTokens = null;
+
+async function getFbDownloaderTokens(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && fbDownloaderTokens && fbDownloaderTokens.expiresAt > now + 30000) {
+    return fbDownloaderTokens;
+  }
+  const res = await fetch('https://fbdownloader.to/en', {
+    headers: {
+      'user-agent': DESKTOP_UA,
+      accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'accept-language': 'en-US,en;q=0.9',
+    },
+    signal: AbortSignal.timeout(FBDOWNLOADER_TIMEOUT_MS),
+  });
+  const html = await res.text();
+  if (html.length > 2 * 1024 * 1024) throw new Error('FBDownloader returned an oversized page.');
+  const pick = (name) => {
+    const patterns = [
+      new RegExp(`${name}\\s*=\\s*"([^"]+)"`),
+      new RegExp(`["']${name}["']\\s*:\\s*["']([^"']+)`),
+      new RegExp(`(?:name|id)="${name}"[^>]*?value="([^"]+)"`),
+      new RegExp(`value="([^"]+)"[^>]*?(?:name|id)="${name}"`),
+    ];
+    for (const pattern of patterns) {
+      const match = html.match(pattern);
+      if (match && match[1]) return match[1];
+    }
+    return '';
+  };
+  const kExp = pick('k_exp');
+  const kToken = pick('k_token');
+  if (!kExp || !kToken) throw new Error('FBDownloader session tokens were not found.');
+  const expSeconds = Number(kExp);
+  const expiresAt = Number.isFinite(expSeconds) && expSeconds > 0
+    ? Math.min(expSeconds * 1000, now + 10 * 60 * 1000)
+    : now + 10 * 60 * 1000;
+  fbDownloaderTokens = { kExp, kToken, expiresAt };
+  return fbDownloaderTokens;
+}
+
+function parseFbDownloaderHtml(html) {
+  const source = String(html || '');
+  const coverMatch = source.match(/<img\b[^>]*src\s*=\s*(["'])([\s\S]*?)\1/i);
+  let coverUrl = null;
+  if (coverMatch) {
+    const candidate = decodeHtmlEntities(coverMatch[2]).trim();
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'https:' && isAllowedMediaHost(parsed.hostname)) coverUrl = candidate;
+    } catch {
+      /* ignore */
+    }
+  }
+  const titleMatch = source.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
+  const title = titleMatch ? stripHtmlTags(titleMatch[1]) : '';
+  let duration = null;
+  const durationMatch = source.match(/<p>\s*(\d+):(\d{1,2})\s*<\/p>/i);
+  if (durationMatch) duration = Number(durationMatch[1]) * 60 + Number(durationMatch[2]);
+
+  const downloads = [];
+  const rowPattern = /<td[^>]*class="video-quality"[^>]*>([\s\S]*?)<\/td>[\s\S]*?<a\b[^>]*href\s*=\s*(["'])([\s\S]*?)\2[^>]*download-link-fb/gi;
+  let row;
+  while ((row = rowPattern.exec(source))) {
+    const href = decodeHtmlEntities(row[3]).trim();
+    const label = stripHtmlTags(row[1]);
+    try {
+      const parsed = new URL(href);
+      if (parsed.protocol === 'https:' && isAllowedMediaHost(parsed.hostname)) {
+        downloads.push(classifyDownloadAnchor({ url: href, label }));
+      }
+    } catch {
+      /* skip malformed href */
+    }
+  }
+  if (!downloads.length) {
+    for (const anchor of parseDownloadAnchors(source)) {
+      if (/download|mp4|hd|sd/i.test(anchor.label) || /\.mp4(?:[?&#]|$)/i.test(anchor.url)) {
+        downloads.push(classifyDownloadAnchor(anchor));
+      }
+    }
+  }
+  return { downloads, title, coverUrl, duration };
+}
+
+async function resolveViaFbDownloader(normalizedUrl) {
+  if (!acquireServiceSlot('fbdownloader')) {
+    throw new ApiError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY');
+  }
+  try {
+    return await withLimitedRetries('fbdownloader', async (attempt) => {
+      const tokens = await getFbDownloaderTokens(attempt > 0);
+      const body = new URLSearchParams({
+        k_exp: tokens.kExp,
+        k_token: tokens.kToken,
+        p: 'home',
+        q: normalizedUrl,
+        html: '',
+        lang: 'en',
+        v: 'v2',
+        w: '',
+      });
+      const res = await fetch('https://fbdownloader.to/api/ajaxSearch', {
+        method: 'POST',
+        headers: {
+          'user-agent': DESKTOP_UA,
+          accept: 'application/json, text/plain, */*',
+          'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          origin: 'https://fbdownloader.to',
+          referer: 'https://fbdownloader.to/en',
+          'x-requested-with': 'XMLHttpRequest',
+        },
+        body,
+        signal: AbortSignal.timeout(FBDOWNLOADER_TIMEOUT_MS),
+      });
+      const text = await res.text();
+      if (res.status === 429 || res.status >= 500) {
+        throw new ApiError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY');
+      }
+      if (!res.ok) {
+        fbDownloaderTokens = null;
+        throw new ApiError(502, 'The downloader service could not fetch this media.', 'SERVICE_ERROR');
+      }
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new ApiError(502, 'The downloader service returned an unexpected response.', 'SERVICE_ERROR');
+      }
+      if (!json || json.status !== 'ok' || typeof json.data !== 'string') {
+        fbDownloaderTokens = null;
+        const detail = json && (json.msg || json.message || json.error);
+        throw new ApiError(
+          502,
+          typeof detail === 'string' && detail ? 'The downloader service could not fetch this video.' : 'No downloadable media was returned for this link.',
+          'SERVICE_ERROR'
+        );
+      }
+      const parsed = parseFbDownloaderHtml(json.data);
+      const unique = parsed.downloads.filter(
+        (item, index, all) =>
+          all.findIndex((other) => other.url === item.url && other.type === item.type && other.quality === item.quality) === index
+      );
+      if (!unique.length) {
+        throw new ApiError(
+          502,
+          'No downloadable media was returned for this link. It may be private, deleted, or require login.',
+          'NO_MEDIA'
+        );
+      }
+      const data = mapThirdPartyDownloads(unique, 'facebook', parsed.title, parsed.coverUrl);
+      data.id = extractFacebookId(normalizedUrl) || '';
+      if (parsed.duration) data.duration = parsed.duration;
+      data.engine = 'fbdownloader';
+      console.log(`[fbdownloader] resolved facebook media (${unique.length} item(s)): ${normalizedUrl}`);
+      return data;
+    }, { attempts: 2, baseDelayMs: 800 });
+  } finally {
+    releaseServiceSlot('fbdownloader');
+  }
+}
+
+/*
+ * Optional operator-configured TikWM-style JSON API. No public no-key API
+ * covers Instagram/Facebook the way TikWM covers TikTok, so instead of
+ * hard-coding an unverified endpoint, an operator can point any of these
+ * variables at a trusted service with the same request shape:
+ *
+ *   TIKTOK_API_URL_TEMPLATE=https://api.example.com/?url={url}
+ *   INSTAGRAM_API_URL_TEMPLATE=...
+ *   FACEBOOK_API_URL_TEMPLATE=...
+ *
+ * The JSON response is scanned for the usual field names; every URL must
+ * still pass the media host allow-list. Unset (the default) = disabled.
+ */
+function genericApiTemplate(platform) {
+  const name = `${platform.toUpperCase()}_API_URL_TEMPLATE`;
+  return String(process.env[name] || '').trim();
+}
+
+function collectGenericMediaValues(data) {
+  const found = [];
+  const visit = (value, keyHint) => {
+    if (!value || typeof value !== 'object' || found.length > 24) return;
+    for (const [key, entry] of Object.entries(value)) {
+      const lower = key.toLowerCase();
+      if (typeof entry === 'string' && entry) {
+        if (/(url|play|mp4|download|media|link|src)/.test(lower) || /(video|image|audio|hd|sd)/.test(lower)) {
+          found.push({ url: entry, label: keyHint || key });
+        }
+      } else if (Array.isArray(entry)) {
+        for (const item of entry) {
+          if (typeof item === 'string' && item) found.push({ url: item, label: key });
+          else visit(item, key);
+        }
+      } else if (entry && typeof entry === 'object') {
+        visit(entry, key);
+      }
+    }
+  };
+  visit(data, '');
+  return found;
+}
+
+async function resolveViaGenericApi(normalizedUrl, platform) {
+  const template = genericApiTemplate(platform);
+  if (!template) return null;
+  if (!acquireServiceSlot('generic')) {
+    throw new ApiError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY');
+  }
+  try {
+    return await withLimitedRetries('generic-api', async () => {
+      const endpoint = template.includes('{url}')
+        ? template.replace('{url}', encodeURIComponent(normalizedUrl))
+        : template;
+      let endpointUrl;
+      try {
+        endpointUrl = new URL(endpoint);
+      } catch {
+        throw new ApiError(502, 'The configured downloader service is invalid.', 'SERVICE_ERROR');
+      }
+      if (endpointUrl.protocol !== 'https:') {
+        throw new ApiError(502, 'The configured downloader service is invalid.', 'SERVICE_ERROR');
+      }
+      const res = await fetch(endpointUrl, {
+        headers: {
+          'user-agent': DESKTOP_UA,
+          accept: 'application/json, text/plain, */*',
+        },
+        signal: AbortSignal.timeout(GENERIC_API_TIMEOUT_MS),
+      });
+      const text = await res.text();
+      if (res.status === 429 || res.status >= 500) {
+        throw new ApiError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY');
+      }
+      if (!res.ok) throw new ApiError(502, 'The downloader service could not fetch this media.', 'SERVICE_ERROR');
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new ApiError(502, 'The downloader service returned an unexpected response.', 'SERVICE_ERROR');
+      }
+      const anchors = collectGenericMediaValues(json)
+        .map((entry) => {
+          const href = entry.url.trim();
+          try {
+            const parsed = new URL(href);
+            if (parsed.protocol !== 'https:' || !isAllowedMediaHost(parsed.hostname)) return null;
+          } catch {
+            return null;
+          }
+          return classifyDownloadAnchor({ url: href, label: entry.label });
+        })
+        .filter(Boolean)
+        .filter((item, index, all) => all.findIndex((o) => o.url === item.url) === index);
+      if (!anchors.length) {
+        throw new ApiError(502, 'No downloadable media was returned for this link.', 'NO_MEDIA');
+      }
+      const data = mapThirdPartyDownloads(anchors, platform, '', null);
+      data.engine = 'generic-api';
+      return data;
+    }, { attempts: 2, baseDelayMs: 600 });
+  } finally {
+    releaseServiceSlot('generic');
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Credentialed provider adapters (Pinterest / Vimeo /                */
+/* Dailymotion / VK / Threads)                                         */
+/* ------------------------------------------------------------------ */
+/*
+ * These adapters wrap official or documented third-party APIs that need
+ * the operator's own credentials. Every one returns null when its
+ * credentials are not configured, so the native resolvers remain the
+ * default path and nothing here pretends to work without a key. Keys are
+ * read from the environment only and are never sent to the browser.
+ * Provider failures are raised as friendly ApiErrors with `noRetry` set
+ * where retrying would waste paid credits or repeat a permission error;
+ * the unified wrappers catch them and continue to the next fallback.
+ */
+
+function providerError(status, message, code, noRetry = true) {
+  const error = new ApiError(status, message, code);
+  if (noRetry) error.noRetry = true;
+  return error;
+}
+
+function providerDownloadsFromItems(items) {
+  const downloads = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || typeof item !== 'object') continue;
+    const href = String(
+      item.url || item.download_url || item.link || item.src || ''
+    ).trim();
+    if (!href) continue;
+    let parsed;
+    try {
+      parsed = new URL(href);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== 'https:' || isPrivateOrLocalHost(parsed.hostname)) continue;
+    if (!isAllowedMediaHost(parsed.hostname)) continue;
+    const classified = classifyDownloadAnchor({
+      url: href,
+      label: String(item.label || item.quality || item.type || ''),
+    });
+    const rawType = String(item.type || '').toLowerCase();
+    if (rawType === 'audio') classified.type = 'audio';
+    else if (rawType === 'photo' || rawType === 'image') classified.type = 'image';
+    else if (rawType === 'video' || rawType === 'muxed') classified.type = 'video';
+    if (item.quality || item.label) classified.quality = String(item.label || item.quality);
+    downloads.push(classified);
+  }
+  return downloads.filter(
+    (item, index, all) =>
+      all.findIndex((o) => o.url === item.url && o.type === item.type) === index
+  );
+}
+
+function applyProviderMeta(data, meta = {}) {
+  if (!data) return data;
+  if (meta.title) data.title = String(meta.title).trim();
+  if (meta.duration) data.duration = Number(meta.duration) || data.duration;
+  if (meta.id) data.id = String(meta.id);
+  if (meta.author) {
+    const username = String(meta.author).replace(/^@/, '').trim();
+    if (username) {
+      data.author = {
+        ...(data.author || {}),
+        username,
+        nickname: meta.authorName ? String(meta.authorName) : username,
+      };
+    }
+  }
+  return data;
+}
+
+async function fetchProviderJson(url, options = {}) {
+  const res = await fetch(url, {
+    method: options.method || 'GET',
+    headers: options.headers || {},
+    body: options.body,
+    signal: AbortSignal.timeout(options.timeoutMs || PROVIDER_TIMEOUT_MS),
+  });
+  const text = await res.text();
+  if (text.length > 2 * 1024 * 1024) {
+    throw providerError(502, 'The downloader service returned an unexpected response.', 'SERVICE_ERROR', false);
+  }
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return { res, json, text };
+}
+
+/* ---- Pinterest: GetInSaver (primary) ------------------------------ */
+async function resolveViaGetInSaver(normalizedUrl) {
+  const key = String(process.env.GETINSAVER_API_KEY || '').trim();
+  if (!key) return null;
+  if (!acquireServiceSlot('getinsaver')) {
+    throw providerError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY', false);
+  }
+  try {
+    return await withLimitedRetries('getinsaver', async () => {
+      const { res, json } = await fetchProviderJson('https://developers.getinsaver.com/v1/resolve', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${key}`,
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: JSON.stringify({ service: 'pinterest', url: normalizedUrl, max_results: 10 }),
+      });
+      if (res.status === 429) {
+        throw providerError(503, 'Too many requests. Please try again shortly.', 'SERVICE_BUSY', false);
+      }
+      if (res.status === 401 || res.status === 402) {
+        throw providerError(503, 'This downloader is temporarily unavailable.', 'SERVICE_ERROR');
+      }
+      if (!res.ok || !json || json.error || json.ok === false) {
+        const code = json && json.code;
+        if (code === 'URL_INVALID') {
+          throw providerError(400, 'Please enter a valid Pinterest pin link.', 'INVALID_URL');
+        }
+        if (code === 'MEDIA_NOT_FOUND') {
+          throw providerError(502, 'This pin does not contain downloadable media.', 'NO_MEDIA');
+        }
+        if (code === 'UPSTREAM_REJECTED') {
+          throw providerError(502, 'This pin is private, deleted, or unavailable.', 'UNAVAILABLE');
+        }
+        throw providerError(502, 'Unable to process this link right now. Please try again.', 'SERVICE_ERROR', res.status >= 500);
+      }
+      const downloads = providerDownloadsFromItems(json.items);
+      if (!downloads.length) {
+        throw providerError(502, 'No downloadable media was returned for this pin.', 'NO_MEDIA');
+      }
+      const meta = json.metadata || {};
+      const data = mapThirdPartyDownloads(
+        downloads, 'pinterest',
+        json.title || meta.title || meta.caption || '',
+        json.thumbnail || meta.thumbnail || null,
+        { engine: 'getinsaver' }
+      );
+      return applyProviderMeta(data, {
+        title: meta.title || meta.caption || '',
+        author: meta.author || '',
+        id: extractPinId(normalizedUrl) || '',
+      });
+    }, { attempts: 2, baseDelayMs: 800 });
+  } finally {
+    releaseServiceSlot('getinsaver');
+  }
+}
+
+/* ---- Pinterest: InterAPI (alternative, deliberately enabled) ------ */
+async function resolveViaInterApi(normalizedUrl) {
+  const key = String(process.env.INTERAPI_API_KEY || '').trim();
+  const enabled = envFlag(process.env.INTERAPI_ENABLED);
+  if (!enabled || !key) return null;
+  if (!acquireServiceSlot('interapi')) {
+    throw providerError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY', false);
+  }
+  try {
+    return await withLimitedRetries('interapi', async () => {
+      const endpoint =
+        'https://api.interapi.dev/api/v1/pinterest?url=' + encodeURIComponent(normalizedUrl);
+      const { res, json } = await fetchProviderJson(endpoint, {
+        headers: { 'x-api-key': key, accept: 'application/json' },
+      });
+      if (res.status === 429) {
+        throw providerError(503, 'Too many requests. Please try again shortly.', 'SERVICE_BUSY', false);
+      }
+      if (!res.ok || !json || (json.status && json.status !== 'success')) {
+        throw providerError(502, 'Unable to process this pin right now. Please try again.', 'SERVICE_ERROR', res.status >= 500 || res.status === 429);
+      }
+      const downloads = providerDownloadsFromItems(json.media);
+      if (!downloads.length) {
+        throw providerError(502, 'No downloadable media was returned for this pin.', 'NO_MEDIA');
+      }
+      const data = mapThirdPartyDownloads(downloads, 'pinterest', json.title || '', json.thumbnail || null, {
+        engine: 'interapi',
+      });
+      return applyProviderMeta(data, {
+        title: json.title || '',
+        author: json.author || '',
+        id: extractPinId(normalizedUrl) || '',
+      });
+    }, { attempts: 2, baseDelayMs: 700 });
+  } finally {
+    releaseServiceSlot('interapi');
+  }
+}
+
+/* ---- Threads: EasyDown -------------------------------------------- */
+async function resolveViaEasyDownThreads(normalizedUrl) {
+  const key = String(process.env.EASYDOWN_API_KEY || '').trim();
+  if (!key) return null;
+  if (!acquireServiceSlot('easydown')) {
+    throw providerError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY', false);
+  }
+  try {
+    return await withLimitedRetries('easydown', async () => {
+      const { res, json } = await fetchProviderJson('https://api.easydown.org/api/v1/platforms/threads/parse', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${key}`,
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: JSON.stringify({ url: normalizedUrl }),
+      });
+      if (res.status === 429) {
+        throw providerError(503, 'Too many requests. Please try again shortly.', 'SERVICE_BUSY', false);
+      }
+      if (!res.ok || !json || (json.status !== undefined && Number(json.status) >= 400)) {
+        throw providerError(502, 'Unable to process this post right now. Please try again.', 'SERVICE_ERROR', res.status >= 500);
+      }
+      const media = (json.data && json.data.media) || json.data || {};
+      const downloads = [];
+
+      // EasyDown returns every size variant of each image. Collapse
+      // variants of the same underlying media (same ig_cache_key) to the
+      // widest one, while keeping distinct carousel items separate.
+      const imageGroups = new Map();
+      for (const image of Array.isArray(media.images) ? media.images : []) {
+        if (!image || !image.url) continue;
+        let groupKey = String(image.url);
+        try {
+          const parsed = new URL(image.url);
+          groupKey = parsed.searchParams.get('ig_cache_key') ||
+            parsed.pathname.split('/').pop() || groupKey;
+        } catch {
+          /* keep raw url as the group */
+        }
+        const current = imageGroups.get(groupKey);
+        if (!current || (Number(image.width) || 0) > (Number(current.width) || 0)) {
+          imageGroups.set(groupKey, image);
+        }
+      }
+      for (const image of imageGroups.values()) {
+        downloads.push({ type: 'image', url: image.url, quality: '', width: image.width, height: image.height });
+      }
+      for (const video of Array.isArray(media.videos) ? media.videos : []) {
+        if (!video || !video.url) continue;
+        const quality = video.quality ||
+          (video.height ? `${video.height}p` : video.width ? `${video.width}p` : '');
+        downloads.push({ type: 'video', url: video.url, quality, width: video.width, height: video.height });
+      }
+      for (const audio of Array.isArray(media.audios) ? media.audios : []) {
+        if (!audio || !audio.url) continue;
+        downloads.push({ type: 'audio', url: audio.url, quality: audio.quality || '' });
+      }
+
+      let classified = providerDownloadsFromItems(downloads);
+      if (!classified.length) {
+        classified = providerDownloadsFromItems(collectGenericMediaValues(json.data || json));
+      }
+      if (!classified.length) {
+        throw providerError(502, 'This post does not contain downloadable media. It may be private or text-only.', 'NO_MEDIA');
+      }
+      const platformData = (json.data && json.data.platformData) || {};
+      const user = platformData.user || {};
+      const data = mapThirdPartyDownloads(
+        classified, 'threads',
+        media.title || platformData.text || '',
+        media.thumbnail || null,
+        { engine: 'easydown' }
+      );
+      return applyProviderMeta(data, {
+        title: platformData.text || media.title || '',
+        author: user.username || '',
+        authorName: user.full_name || user.username || '',
+        duration: media.duration || 0,
+        id: extractThreadsCode(normalizedUrl) || String(platformData.id || ''),
+      });
+    }, { attempts: 2, baseDelayMs: 800 });
+  } finally {
+    releaseServiceSlot('easydown');
+  }
+}
+
+/* ---- Vimeo: official API with the operator's token ---------------- */
+let vimeoOfficialTokenCache = { token: '', expires: 0 };
+
+async function getVimeoOfficialToken() {
+  const configured = String(process.env.VIMEO_ACCESS_TOKEN || '').trim();
+  if (configured) return configured;
+  const clientId = String(process.env.VIMEO_CLIENT_ID || '').trim();
+  const clientSecret = String(process.env.VIMEO_CLIENT_SECRET || '').trim();
+  if (!clientId || !clientSecret) return '';
+  const now = Date.now();
+  if (vimeoOfficialTokenCache.token && vimeoOfficialTokenCache.expires > now) {
+    return vimeoOfficialTokenCache.token;
+  }
+  const basic = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+  const { res, json } = await fetchProviderJson('https://api.vimeo.com/oauth/authorize/client', {
+    method: 'POST',
+    headers: {
+      authorization: `Basic ${basic}`,
+      'content-type': 'application/x-www-form-urlencoded',
+      accept: 'application/vnd.vimeo.*+json; version=3.4',
+    },
+    body: 'grant_type=client_credentials&scope=' + encodeURIComponent('public private video_files'),
+    timeoutMs: 20000,
+  });
+  if (!res.ok || !json || !json.access_token) return '';
+  const ttl = Math.max(300, Math.min(Number(json.expires_in) || 3600, 86400) - 120);
+  vimeoOfficialTokenCache = { token: json.access_token, expires: now + ttl * 1000 };
+  return json.access_token;
+}
+
+async function resolveViaVimeoOfficial(normalizedUrl) {
+  const id = extractVimeoId(normalizedUrl);
+  if (!id) return null;
+  if (!acquireServiceSlot('vimeoapi')) {
+    throw providerError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY', false);
+  }
+  try {
+    const token = await getVimeoOfficialToken();
+    if (!token) return null;
+    return await withLimitedRetries('vimeo-official', async () => {
+      const { res, json } = await fetchProviderJson(`https://api.vimeo.com/videos/${id}`, {
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/vnd.vimeo.*+json; version=3.4',
+        },
+      });
+      if (res.status === 401 || res.status === 403) {
+        throw providerError(503, 'This downloader is temporarily unavailable for this video.', 'SERVICE_ERROR');
+      }
+      if (res.status === 404) {
+        throw providerError(404, 'This Vimeo video was not found. It may be private or deleted.', 'UNAVAILABLE');
+      }
+      if (!res.ok || !json) {
+        throw providerError(502, 'Unable to process this video right now. Please try again.', 'SERVICE_ERROR', res.status >= 500);
+      }
+      const files = (Array.isArray(json.files) ? json.files : []).filter(
+        (file) => file && file.link && /mp4|video/i.test(String(file.type || file.link))
+      );
+      const downloads = providerDownloadsFromItems(
+        files.map((file) => ({
+          type: 'video',
+          url: file.link,
+          quality: file.height ? `${file.height}p` : file.quality || '',
+        }))
+      );
+      if (!downloads.length) {
+        throw providerError(
+          502,
+          'This Vimeo video does not expose downloadable files to the configured account. It may be private or download-disabled.',
+          'PERMISSION_DENIED'
+        );
+      }
+      const cover = pickVimeoPicture(json);
+      const user = json.user || {};
+      const usernameFromUri = user.uri ? String(user.uri).split('/').pop() : '';
+      const data = mapThirdPartyDownloads(downloads, 'vimeo', json.name || '', cover, {
+        engine: 'vimeo-official',
+      });
+      return applyProviderMeta(data, {
+        title: json.name || '',
+        author: usernameFromUri || '',
+        authorName: user.name || '',
+        duration: json.duration || 0,
+        id,
+      });
+    }, { attempts: 2, baseDelayMs: 700 });
+  } finally {
+    releaseServiceSlot('vimeoapi');
+  }
+}
+
+/* ---- Dailymotion: official partner download URLs ------------------ */
+let dailymotionTokenCache = { token: '', expires: 0 };
+
+async function getDailymotionToken() {
+  const configured = String(process.env.DAILYMOTION_ACCESS_TOKEN || '').trim();
+  if (configured) return configured;
+  const clientId = String(process.env.DAILYMOTION_CLIENT_ID || '').trim();
+  const clientSecret = String(process.env.DAILYMOTION_CLIENT_SECRET || '').trim();
+  if (!clientId || !clientSecret) return '';
+  const now = Date.now();
+  if (dailymotionTokenCache.token && dailymotionTokenCache.expires > now) {
+    return dailymotionTokenCache.token;
+  }
+  const body = new URLSearchParams({
+    grant_type: 'client_credentials',
+    scope: 'video.read',
+    client_id: clientId,
+    client_secret: clientSecret,
+  });
+  const { res, json } = await fetchProviderJson('https://oauth2.dailymotion.com/v2/token', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+    body: body.toString(),
+    timeoutMs: 20000,
+  });
+  if (!res.ok || !json || !json.access_token) return '';
+  const ttl = Math.max(300, Math.min(Number(json.expires_in) || 3600, 86400) - 120);
+  dailymotionTokenCache = { token: json.access_token, expires: now + ttl * 1000 };
+  return json.access_token;
+}
+
+async function resolveViaDailymotionOfficial(normalizedUrl) {
+  const id = extractDailymotionId(normalizedUrl);
+  if (!id) return null;
+  if (!acquireServiceSlot('dailymotionapi')) {
+    throw providerError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY', false);
+  }
+  try {
+    const token = await getDailymotionToken();
+    if (!token) return null;
+    return await withLimitedRetries('dailymotion-official', async () => {
+      const { res, json } = await fetchProviderJson(
+        `https://api.dailymotion.com/v2/videos/${encodeURIComponent(id)}/downloads`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: '{}',
+        }
+      );
+      if (res.status === 401 || res.status === 403) {
+        throw providerError(
+          503,
+          'Dailymotion downloads require a partner account with the Stream URL add-on enabled.',
+          'PERMISSION_DENIED'
+        );
+      }
+      if (res.status === 404) {
+        throw providerError(404, 'This Dailymotion video was not found. It may be private or deleted.', 'UNAVAILABLE');
+      }
+      if (!res.ok || !json) {
+        throw providerError(502, 'Unable to process this video right now. Please try again.', 'SERVICE_ERROR', res.status >= 500);
+      }
+      const entries = Array.isArray(json.downloads) ? json.downloads : [];
+      const downloads = providerDownloadsFromItems(
+        entries.map((entry) => ({
+          type: entry.type === 'audio' ? 'audio' : 'video',
+          url: entry.download_url,
+          quality: entry.label || entry.quality || '',
+        }))
+      );
+      if (!downloads.length) {
+        throw providerError(
+          502,
+          'Dailymotion did not return downloadable files for this video. The partner Stream URL feature may not be enabled.',
+          'PERMISSION_DENIED'
+        );
+      }
+      // Best-effort metadata for title/thumbnail; the downloads endpoint
+      // itself returns renditions only.
+      let title = '';
+      let cover = null;
+      try {
+        const meta = await fetchProviderJson(`https://api.dailymotion.com/video/${encodeURIComponent(id)}`, {
+          headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+          timeoutMs: 15000,
+        });
+        if (meta.json) {
+          title = String(meta.json.title || '');
+          const thumb = meta.json.thumbnail_720_url || meta.json.thumbnail_480_url || meta.json.thumbnail_url || meta.json.poster;
+          if (thumb) {
+            try {
+              const parsed = new URL(String(thumb));
+              if (parsed.protocol === 'https:' && isAllowedMediaHost(parsed.hostname)) cover = String(thumb);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      } catch {
+        /* metadata is optional */
+      }
+      const data = mapThirdPartyDownloads(downloads, 'dailymotion', title, cover, {
+        engine: 'dailymotion-official',
+      });
+      return applyProviderMeta(data, { title, id });
+    }, { attempts: 2, baseDelayMs: 800 });
+  } finally {
+    releaseServiceSlot('dailymotionapi');
+  }
+}
+
+/* ---- VK: official API token and/or configured downloader API ------ */
+async function resolveViaVkAdapters(normalizedUrl) {
+  const videoId = normalizeVkVideoId(normalizedUrl);
+  const token = String(process.env.VK_API_TOKEN || '').trim();
+  const downloaderKey = String(process.env.VK_DOWNLOADER_API_KEY || '').trim();
+  const downloaderBase = String(process.env.VK_DOWNLOADER_API_BASE_URL || '').trim();
+  if (!token && !(downloaderKey && downloaderBase)) return null;
+  if (!acquireServiceSlot('vkapi')) {
+    throw providerError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY', false);
+  }
+  try {
+    // 1) Official VK API (video.get). It returns metadata and, for
+    //    accessible videos, sometimes direct file links; when it returns
+    //    none we fall through to the configured downloader API.
+    if (token && videoId) {
+      try {
+        const endpoint =
+          'https://api.vk.com/method/video.get?v=5.131&access_token=' +
+          encodeURIComponent(token) +
+          '&videos=' + encodeURIComponent(videoId);
+        const { res, json } = await fetchProviderJson(endpoint, { headers: { accept: 'application/json' } });
+        const item =
+          json && json.response && Array.isArray(json.response) ? json.response[0] : null;
+        if (res.ok && item) {
+          const downloads = providerDownloadsFromItems(
+            collectGenericMediaValues(item).map((entry) => ({ url: entry.url, label: entry.label }))
+          );
+          if (downloads.length) {
+            const sizes = Array.isArray(item.image) ? item.image : [];
+            const best = sizes.reduce(
+              (acc, size) => (!acc || (Number(size.width) || 0) > (Number(acc.width) || 0) ? size : acc),
+              null
+            );
+            const data = mapThirdPartyDownloads(downloads, 'vk', item.title || '', best && best.url ? best.url : null, {
+              engine: 'vk-official',
+            });
+            return applyProviderMeta(data, {
+              title: item.title || '',
+              duration: item.duration || 0,
+              id: videoId,
+            });
+          }
+        }
+      } catch (error) {
+        console.warn('[vk-official] failed:', error.message);
+      }
+    }
+
+    // 2) Operator-configured third-party downloader API. No endpoint is
+    //    hard-coded: VK_DOWNLOADER_API_BASE_URL must be supplied, and the
+    //    JSON response is scanned for the usual media fields.
+    if (downloaderKey && downloaderBase) {
+      return await withLimitedRetries('vk-downloader', async () => {
+        let endpointUrl;
+        try {
+          endpointUrl = new URL(
+            downloaderBase.includes('{url}')
+              ? downloaderBase.replace('{url}', encodeURIComponent(normalizedUrl))
+              : downloaderBase
+          );
+          if (!downloaderBase.includes('{url}') && !endpointUrl.searchParams.has('url')) {
+            endpointUrl.searchParams.set('url', normalizedUrl);
+          }
+        } catch {
+          throw providerError(502, 'The configured VK downloader service is invalid.', 'SERVICE_ERROR');
+        }
+        if (endpointUrl.protocol !== 'https:') {
+          throw providerError(502, 'The configured VK downloader service is invalid.', 'SERVICE_ERROR');
+        }
+        const { res, json } = await fetchProviderJson(endpointUrl, {
+          headers: {
+            'x-api-key': downloaderKey,
+            authorization: `Bearer ${downloaderKey}`,
+            accept: 'application/json',
+          },
+        });
+        if (res.status === 429) {
+          throw providerError(503, 'Too many requests. Please try again shortly.', 'SERVICE_BUSY', false);
+        }
+        if (!res.ok || !json) {
+          throw providerError(502, 'Unable to process this VK video right now. Please try again.', 'SERVICE_ERROR', res.status >= 500);
+        }
+        const downloads = providerDownloadsFromItems(
+          collectGenericMediaValues(json).map((entry) => ({ url: entry.url, label: entry.label }))
+        );
+        if (!downloads.length) {
+          throw providerError(502, 'No downloadable media was returned for this VK video.', 'NO_MEDIA');
+        }
+        const data = mapThirdPartyDownloads(downloads, 'vk', '', null, { engine: 'vk-downloader' });
+        return applyProviderMeta(data, { id: videoId || '' });
+      }, { attempts: 2, baseDelayMs: 700 });
+    }
+    return null;
+  } finally {
+    releaseServiceSlot('vkapi');
+  }
+}
+
+// Instagram oEmbed is metadata-only and frequently blocked for datacenter
+// IPs, so it is used solely to fill a missing title/author and never gates
+// the download result.
+async function fetchInstagramOEmbedTitle(normalizedUrl) {
+  try {
+    const endpoint =
+      'https://www.instagram.com/api/v1/oembed/?url=' + encodeURIComponent(normalizedUrl);
+    const res = await fetch(endpoint, {
+      headers: { 'user-agent': DESKTOP_UA, accept: 'application/json' },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    return {
+      title: typeof json.title === 'string' ? json.title : '',
+      author: typeof json.author_name === 'string' ? json.author_name : '',
+    };
+  } catch {
+    return null;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -2057,20 +4321,15 @@ function isFacebookHost(hostname) {
 }
 
 function extractFacebookUrl(input) {
-  const text = String(input || '').trim();
-  const match = text.match(/https?:\/\/[^\s<>"'`]+/i);
-  const candidate = match ? match[0].replace(/[)\],.;!?]+$/g, '') : text;
-  let url;
-  try {
-    url = new URL(candidate);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
-  if (!isFacebookHost(url.hostname)) return null;
-  url.protocol = 'https:';
-  url.hash = '';
-  return url;
+  const info = normalizeSocialUrl(input, 'facebook');
+  if (info) return info.url;
+  // Legacy permissive fallback for Facebook pages the strict patterns do
+  // not cover (kept so the resolver can produce its specific error).
+  const parsed = extractUrlCandidate(input);
+  if (!parsed || !isFacebookHost(parsed.hostname)) return null;
+  parsed.protocol = 'https:';
+  parsed.hash = '';
+  return parsed;
 }
 
 function extractFacebookId(value) {
@@ -2358,9 +4617,15 @@ function mapFacebookMedia(data) {
     };
   });
 
+  const videoCandidates = (data.videoCandidates || [])
+    .map((value) => String(value).replace(/^http:/i, 'https:'))
+    .filter((value, index, all) => value && all.indexOf(value) === index);
   const videoSource = data.videoUrl
     ? String(data.videoUrl).replace(/^http:/i, 'https:')
-    : null;
+    : videoCandidates[0] || null;
+  if (videoSource && !videoCandidates.includes(videoSource)) {
+    videoCandidates.unshift(videoSource);
+  }
   const coverSource = data.cover
     ? String(data.cover).replace(/^http:/i, 'https:')
     : null;
@@ -2388,11 +4653,27 @@ function mapFacebookMedia(data) {
     cover: coverSource ? mediaProxy(coverSource) : null,
     video: videoSource
       ? {
-          url: mediaProxy(videoSource),
-          download: mediaProxy(videoSource, {
+          // /api/media tries every candidate in order, so a dead HD mirror
+          // still falls back to SD instead of breaking playback.
+          url: mediaProxy(videoCandidates.length ? videoCandidates : videoSource),
+          download: mediaProxy(videoCandidates.length ? videoCandidates : videoSource, {
             download: true,
             filename: `${base}.mp4`,
           }),
+          ...(Array.isArray(data.qualities) && data.qualities.length
+            ? {
+                qualities: data.qualities
+                  .filter((q) => q && q.url)
+                  .map((q) => ({
+                    quality: String(q.quality || ''),
+                    url: mediaProxy(String(q.url).replace(/^http:/i, 'https:')),
+                    download: mediaProxy(String(q.url).replace(/^http:/i, 'https:'), {
+                      download: true,
+                      filename: `${base}.mp4`,
+                    }),
+                  })),
+              }
+            : {}),
         }
       : null,
     audio: null,
@@ -2486,6 +4767,11 @@ async function resolveFacebookDirect(inputUrl) {
       stats: meta.stats,
       cover: meta.image,
       videoUrl,
+      videoCandidates: sources.candidates,
+      qualities: [
+        sources.hd ? { quality: 'HD', url: sources.hd } : null,
+        sources.sd ? { quality: 'SD', url: sources.sd } : null,
+      ].filter(Boolean),
       images: [],
     });
   }
@@ -2925,25 +5211,8 @@ function isInstagramHost(hostname) {
 }
 
 function extractInstagramUrl(input) {
-  const text = String(input || '').trim();
-  const match = text.match(/https?:\/\/[^\s<>"'`]+/i);
-  const candidate = match ? match[0].replace(/[)\],.;!?]+$/g, '') : text;
-  let url;
-  try {
-    url = new URL(candidate);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
-  if (!isInstagramHost(url.hostname)) return null;
-  const isPost = /\/(?:[^/?#]+\/)?(?:p|reel|tv)\/[A-Za-z0-9_-]{5,}(?:\/|$)/i.test(
-    url.pathname
-  );
-  const isShare = /^\/share\/[A-Za-z0-9_-]{5,}\/?$/i.test(url.pathname);
-  if (!isPost && !isShare) return null;
-  url.protocol = 'https:';
-  url.hash = '';
-  return url;
+  const info = normalizeSocialUrl(input, 'instagram');
+  return info ? info.url : null;
 }
 
 function extractInstagramCode(value) {
@@ -3278,8 +5547,7 @@ async function resolveInstagramDirect(inputUrl) {
 
   if (blocked) {
     console.warn(
-      '[instagram-resolve] Instagram blocked this server IP. ' +
-        'On cloud hosts set HTTPS_PROXY to a residential proxy.'
+      '[instagram-resolve] Instagram blocked this server IP and yt-dlp also failed.'
     );
     throw new ApiError(
       503,
@@ -4312,193 +6580,328 @@ function isRateLimited(req) {
 /* Route handlers                                                      */
 /* ------------------------------------------------------------------ */
 
-async function handleResolve(req, res, requestUrl) {
-  const raw = requestUrl.searchParams.get('url') || '';
-  if (!raw.trim()) throw new ApiError(400, 'Paste a TikTok link to get started.');
-  if (raw.length > 2048) throw new ApiError(400, 'That link is too long.');
-  if (isRateLimited(req)) {
-    throw new ApiError(429, 'Too many requests — wait a minute and try again.');
-  }
-
-  const target = extractTikTokUrl(raw);
-  if (!target) {
-    throw new ApiError(
-      400,
-      'That doesn’t look like a TikTok link. Try something like https://www.tiktok.com/@user/video/123…'
-    );
-  }
-
-  let data = null;
-  let directError = null;
+function formatFromProxyUrl(proxyUrl, fallback) {
   try {
-    data = await resolveDirect(target.href);
-  } catch (error) {
-    directError = error;
-    console.warn('[resolve] direct failed:', error.message);
+    const parsed = new URL(String(proxyUrl), 'https://localhost');
+    const name = parsed.searchParams.get('fn') || '';
+    const ext = path.extname(name).replace(/^\./, '').toLowerCase();
+    if (/^[a-z0-9]{2,5}$/.test(ext)) return ext;
+    const inner = parsed.searchParams.get('u') || '';
+    if (inner) return extensionFromUrl(inner, fallback).replace(/^\./, '');
+  } catch {
+    /* ignore */
   }
+  return fallback;
+}
 
-  if (!data) {
-    try {
-      data = await resolveViaTikwm(target.href);
-    } catch (error) {
-      console.warn('[resolve] fallback failed:', error.message);
+function unifiedMediaType(data, info) {
+  if (data && data.type === 'photos') {
+    if (
+      (info.platform === 'instagram' || info.platform === 'threads') &&
+      Array.isArray(data.images) && data.images.length > 1
+    ) return 'carousel';
+    return Array.isArray(data.images) && data.images.length === 1 ? 'photo' : 'photos';
+  }
+  if (info.mediaType && info.mediaType !== 'short_link' && info.mediaType !== 'shared') {
+    return info.mediaType;
+  }
+  return 'video';
+}
+
+// Adds the unified contract (success/platform/mediaType/originalUrl/
+// normalizedUrl/metadata/media) alongside the legacy payload. The legacy
+// fields are untouched, so the existing frontend keeps working verbatim.
+function enrichUnifiedResponse(data, info) {
+  if (!data || typeof data !== 'object') return data;
+  if (data.success && data.platform === info.platform && Array.isArray(data.media)) return data;
+
+  const media = [];
+  const seen = new Set();
+  const push = (entry) => {
+    const key = `${entry.type}|${entry.quality || ''}|${entry.url || ''}|${entry.download || ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    media.push(entry);
+  };
+
+  if (data.video) {
+    const qualities = Array.isArray(data.video.qualities) ? data.video.qualities : [];
+    if (qualities.length > 1) {
+      for (const q of qualities) {
+        push({
+          type: 'video',
+          quality: String(q.quality || ''),
+          format: formatFromProxyUrl(q.download || q.url, 'mp4'),
+          url: q.url,
+          download: q.download,
+          hasAudio: true,
+        });
+      }
+    } else {
+      push({
+        type: 'video',
+        quality: qualities.length === 1 ? String(qualities[0].quality || '') : '',
+        format: formatFromProxyUrl(data.video.download || data.video.url, 'mp4'),
+        url: data.video.url,
+        download: data.video.download,
+        hasAudio: true,
+      });
     }
   }
 
+  for (const image of Array.isArray(data.images) ? data.images : []) {
+    if (!image || !image.url) continue;
+    if (image.kind === 'video') {
+      push({
+        type: 'video',
+        quality: '',
+        format: formatFromProxyUrl(image.download || image.url, 'mp4'),
+        url: image.url,
+        download: image.download,
+        poster: image.poster || null,
+        hasAudio: true,
+      });
+    } else {
+      push({
+        type: 'image',
+        quality: '',
+        format: formatFromProxyUrl(image.download || image.url, 'jpg'),
+        url: image.url,
+        download: image.download,
+        hasAudio: false,
+      });
+    }
+  }
+
+  if (data.audio) {
+    push({
+      type: 'audio',
+      quality: '',
+      format: formatFromProxyUrl(data.audio.download || data.audio.url, 'm4a'),
+      url: data.audio.url,
+      download: data.audio.download,
+      hasAudio: true,
+    });
+  }
+
+  const thumbnail =
+    data.cover ||
+    (Array.isArray(data.images) && data.images[0]
+      ? data.images[0].poster || data.images[0].url
+      : null);
+
+  return {
+    ...data,
+    success: true,
+    platform: info.platform,
+    mediaType: unifiedMediaType(data, info),
+    originalUrl: info.originalUrl,
+    normalizedUrl: info.normalizedUrl,
+    metadata: {
+      title: String(data.title || ''),
+      author: (data.author && (data.author.nickname || data.author.username)) || '',
+      thumbnail,
+      duration: data.duration || null,
+      createdAt: data.createdAt || null,
+    },
+    media,
+  };
+}
+
+async function resolveWithCache(info, resolver, label) {
+  const started = Date.now();
+  const cacheKey = `${info.platform}:${info.normalizedUrl}`;
+  const cached = getResolveCache(cacheKey);
+  if (cached) {
+    logResolution({
+      platform: info.platform, mediaType: cached.mediaType,
+      service: 'cache', status: 200, durationMs: Date.now() - started,
+    });
+    return cached;
+  }
+  let data;
+  try {
+    data = await resolver(info);
+  } catch (error) {
+    logResolution({
+      platform: info.platform, mediaType: info.mediaType,
+      service: label, status: (error && error.status) || 500,
+      durationMs: Date.now() - started,
+      errorCategory: (error && error.code) || 'ERROR',
+    });
+    throw error;
+  }
+  const enriched = enrichUnifiedResponse(data, info);
+  setResolveCache(cacheKey, enriched);
+  logResolution({
+    platform: info.platform, mediaType: enriched.mediaType,
+    service: data.engine || data.source || label, status: 200,
+    durationMs: Date.now() - started,
+  });
+  return enriched;
+}
+
+function prepareSocialResolve(req, raw, expectedPlatform, emptyMessage, invalidMessage, label) {
+  if (!String(raw || '').trim()) {
+    throw new ApiError(400, emptyMessage, 'INVALID_URL');
+  }
+  if (String(raw).length > 2048) {
+    throw new ApiError(400, 'That link is too long. Please paste the full link from the app.', 'INVALID_URL');
+  }
+  if (isRateLimited(req)) {
+    throw new ApiError(429, 'Too many requests — wait a minute and try again.', 'SERVICE_BUSY');
+  }
+  let info = normalizeSocialUrl(raw, expectedPlatform);
+  if (!info && expectedPlatform === 'vk') {
+    // Preserve the legacy behaviour of accepting a bare VK video id.
+    const legacy = extractVkUrl(raw);
+    if (legacy) info = normalizeSocialUrl(legacy.href, 'vk');
+  }
+  if (!info && expectedPlatform === 'vimeo') {
+    // Preserve the legacy behaviour of accepting a bare Vimeo numeric id.
+    const legacy = extractVimeoUrl(raw);
+    if (legacy) info = normalizeSocialUrl(legacy.href, 'vimeo');
+  }
+  if (!info) {
+    throw new ApiError(400, invalidMessage, 'INVALID_URL');
+  }
+  console.log(
+    `[${label}] platform=${info.platform} mediaType=${info.mediaType} normalized=${info.normalizedUrl} needsExpansion=${info.needsExpansion}`
+  );
+  return info;
+}
+
+async function resolveTikTokMedia(info) {
+  const normalizedUrl = info.normalizedUrl;
+  let data = null;
+  let directError = null;
+  try {
+    data = await resolveDirect(normalizedUrl);
+  } catch (error) {
+    directError = error;
+    console.warn('[resolve] tiktok direct failed:', error.message);
+  }
   if (!data) {
+    try {
+      data = await resolveViaTikwm(normalizedUrl);
+    } catch (error) {
+      console.warn('[resolve] tikwm fallback failed:', error.message);
+    }
+  }
+  if (!data) {
+    try {
+      data = await resolveViaGenericApi(normalizedUrl, 'tiktok');
+    } catch (error) {
+      console.warn('[resolve] generic tiktok api failed:', error.message);
+    }
+  }
+  if (!data) {
+    try {
+      data = await resolveViaSnapSave(normalizedUrl, 'tiktok');
+    } catch (error) {
+      console.warn('[resolve] snapsave tiktok fallback failed:', error.message);
+    }
+  }
+  if (!data) {
+    data = await tryYtDlpFallback('tiktok', normalizedUrl, 'resolve');
+  }
+  if (!data) {
+    if (directError && directError.status === 503) {
+      console.warn('[resolve] TikTok WAF is blocking this server IP and yt-dlp also failed.');
+      throw new ApiError(
+        503,
+        'TikTok is blocking requests from this server right now. Please try again later.',
+        'SERVICE_BUSY'
+      );
+    }
     const message =
       directError && directError.status === 404
         ? directError.message
         : 'Could not read this video. It may be private, deleted, or region-locked.';
-    if (directError && directError.status === 503) {
-      console.warn(
-        '[resolve] TikTok WAF is blocking this server IP. ' +
-          'On cloud hosts set HTTPS_PROXY to a residential proxy.'
-      );
-      throw new ApiError(
-        503,
-        'TikTok is blocking requests from this server right now. Please try again later.'
-      );
-    }
-    throw new ApiError(directError && directError.status === 404 ? 404 : 502, message);
-  }
-
-  sendJson(res, req, 200, data);
-}
-
-async function handlePinterestResolve(req, res, requestUrl) {
-  const raw = requestUrl.searchParams.get('url') || '';
-  if (!raw.trim()) throw new ApiError(400, 'Paste a Pinterest link to get started.');
-  if (raw.length > 2048) throw new ApiError(400, 'That link is too long.');
-  if (isRateLimited(req)) {
-    throw new ApiError(429, 'Too many requests — wait a minute and try again.');
-  }
-
-  const target = extractPinterestUrl(raw);
-  if (!target) {
     throw new ApiError(
-      400,
-      'That doesn’t look like a Pinterest link. Try something like https://www.pinterest.com/pin/123…'
+      directError && directError.status === 404 ? 404 : 502,
+      message,
+      directError && directError.status === 404 ? 'UNAVAILABLE' : 'NO_MEDIA'
     );
   }
+  return data;
+}
 
+async function resolveFacebookMedia(info) {
+  const normalizedUrl = info.normalizedUrl;
   let data = null;
   let directError = null;
   try {
-    data = await resolvePinterestDirect(target.href);
-  } catch (error) {
-    directError = error;
-    console.warn('[pinterest-resolve] direct failed:', error.message);
-  }
-
-  if (!data) {
-    const message =
-      directError && directError.status === 404
-        ? directError.message
-        : 'Could not read this pin. It may be private, deleted, or require login.';
-    throw new ApiError(directError && directError.status === 404 ? 404 : 502, message);
-  }
-
-  sendJson(res, req, 200, data);
-}
-
-async function handleFacebookResolve(req, res, requestUrl) {
-  const raw = requestUrl.searchParams.get('url') || '';
-  if (!raw.trim()) throw new ApiError(400, 'Paste a Facebook link to get started.');
-  if (raw.length > 2048) throw new ApiError(400, 'That link is too long.');
-  if (isRateLimited(req)) {
-    throw new ApiError(429, 'Too many requests — wait a minute and try again.');
-  }
-
-  const target = extractFacebookUrl(raw);
-  if (!target) {
-    throw new ApiError(
-      400,
-      'That doesn’t look like a Facebook link. Try something like https://www.facebook.com/watch/?v=123…'
-    );
-  }
-
-  let data = null;
-  let directError = null;
-  try {
-    data = await resolveFacebookDirect(target.href);
+    data = await resolveFacebookDirect(normalizedUrl);
   } catch (error) {
     directError = error;
     console.warn('[facebook-resolve] direct failed:', error.message);
   }
-
+  if (!data) {
+    try {
+      data = await resolveViaFbDownloader(normalizedUrl);
+    } catch (error) {
+      console.warn('[facebook-resolve] fbdownloader fallback failed:', error.message);
+    }
+  }
+  if (!data) {
+    try {
+      data = await resolveViaSnapSave(normalizedUrl, 'facebook');
+    } catch (error) {
+      console.warn('[facebook-resolve] snapsave fallback failed:', error.message);
+    }
+  }
+  if (!data) {
+    try {
+      data = await resolveViaGenericApi(normalizedUrl, 'facebook');
+    } catch (error) {
+      console.warn('[facebook-resolve] generic facebook api failed:', error.message);
+    }
+  }
+  if (!data) {
+    data = await tryYtDlpFallback('facebook', normalizedUrl, 'facebook-resolve');
+  }
   if (!data) {
     const message =
       directError && directError.status === 404
         ? directError.message
         : 'Could not read this post. It may be private, deleted, or require login.';
-    throw new ApiError(directError && directError.status === 404 ? 404 : 502, message);
-  }
-
-  sendJson(res, req, 200, data);
-}
-
-async function handleThreadsResolve(req, res, requestUrl) {
-  const raw = requestUrl.searchParams.get('url') || '';
-  if (!raw.trim()) throw new ApiError(400, 'Paste a Threads link to get started.');
-  if (raw.length > 2048) throw new ApiError(400, 'That link is too long.');
-  if (isRateLimited(req)) {
-    throw new ApiError(429, 'Too many requests — wait a minute and try again.');
-  }
-
-  const target = extractThreadsUrl(raw);
-  if (!target) {
     throw new ApiError(
-      400,
-      'That doesn’t look like a Threads post link. Try something like https://www.threads.com/@user/post/ABC123…'
+      directError && directError.status === 404 ? 404 : 502,
+      message,
+      directError && directError.status === 404 ? 'UNAVAILABLE' : 'NO_MEDIA'
     );
   }
+  return data;
+}
 
+async function resolveInstagramMedia(info) {
+  const normalizedUrl = info.normalizedUrl;
   let data = null;
   let directError = null;
   try {
-    data = await resolveThreadsDirect(target.href);
-  } catch (error) {
-    directError = error;
-    console.warn('[threads-resolve] direct failed:', error.message);
-  }
-
-  if (!data) {
-    const message =
-      directError && directError.status === 404
-        ? directError.message
-        : 'Could not read this post. It may be private, deleted, or require login.';
-    throw new ApiError(directError && directError.status === 404 ? 404 : 502, message);
-  }
-
-  sendJson(res, req, 200, data);
-}
-
-async function handleInstagramResolve(req, res, requestUrl) {
-  const raw = requestUrl.searchParams.get('url') || '';
-  if (!raw.trim()) throw new ApiError(400, 'Paste an Instagram link to get started.');
-  if (raw.length > 2048) throw new ApiError(400, 'That link is too long.');
-  if (isRateLimited(req)) {
-    throw new ApiError(429, 'Too many requests — wait a minute and try again.');
-  }
-
-  const target = extractInstagramUrl(raw);
-  if (!target) {
-    throw new ApiError(
-      400,
-      'That doesn’t look like an Instagram post link. Try something like https://www.instagram.com/p/ABC123… or /reel/ABC123…'
-    );
-  }
-
-  let data = null;
-  let directError = null;
-  try {
-    data = await resolveInstagramDirect(target.href);
+    data = await resolveInstagramDirect(normalizedUrl);
   } catch (error) {
     directError = error;
     console.warn('[instagram-resolve] direct failed:', error.message);
   }
-
+  if (!data) {
+    try {
+      data = await resolveViaSnapSave(normalizedUrl, 'instagram');
+    } catch (error) {
+      console.warn('[instagram-resolve] snapsave fallback failed:', error.message);
+    }
+  }
+  if (!data) {
+    try {
+      data = await resolveViaGenericApi(normalizedUrl, 'instagram');
+    } catch (error) {
+      console.warn('[instagram-resolve] generic instagram api failed:', error.message);
+    }
+  }
+  if (!data) {
+    data = await tryYtDlpFallback('instagram', normalizedUrl, 'instagram-resolve');
+  }
   if (!data) {
     const message =
       directError && directError.status
@@ -4506,100 +6909,389 @@ async function handleInstagramResolve(req, res, requestUrl) {
         : 'Could not read this post. It may be private, deleted, or require login.';
     throw new ApiError(
       directError && directError.status ? directError.status : 502,
-      message
+      message,
+      directError && directError.status === 404 ? 'UNAVAILABLE' : 'NO_MEDIA'
     );
   }
+  // oEmbed only fills empty metadata; it never gates the download.
+  if (!data.title) {
+    const oembed = await fetchInstagramOEmbedTitle(normalizedUrl);
+    if (oembed) {
+      if (oembed.title) data.title = oembed.title;
+      if (oembed.author && (!data.author || !data.author.nickname || data.author.nickname === 'Instagram user')) {
+        data.author = { ...(data.author || {}), nickname: oembed.author };
+      }
+    }
+  }
+  return data;
+}
 
+async function resolvePinterestMedia(info) {
+  const normalizedUrl = info.normalizedUrl;
+  let data = null;
+  let directError = null;
+  try {
+    data = await resolvePinterestDirect(normalizedUrl);
+  } catch (error) {
+    directError = error;
+    console.warn('[pinterest-resolve] direct failed:', error.message);
+  }
+  if (!data) {
+    try {
+      data = await resolveViaGetInSaver(normalizedUrl);
+    } catch (error) {
+      console.warn('[pinterest-resolve] getinsaver fallback failed:', error.message);
+    }
+  }
+  if (!data) {
+    try {
+      data = await resolveViaInterApi(normalizedUrl);
+    } catch (error) {
+      console.warn('[pinterest-resolve] interapi fallback failed:', error.message);
+    }
+  }
+  if (!data) {
+    data = await tryYtDlpFallback('pinterest', normalizedUrl, 'pinterest-resolve');
+  }
+  if (!data) {
+    const message =
+      directError && directError.status === 404
+        ? directError.message
+        : 'Could not read this pin. It may be private, deleted, or require login.';
+    throw new ApiError(
+      directError && directError.status === 404 ? 404 : 502,
+      message,
+      directError && directError.status === 404 ? 'UNAVAILABLE' : 'NO_MEDIA'
+    );
+  }
+  return data;
+}
+
+async function resolveThreadsMedia(info) {
+  const normalizedUrl = info.normalizedUrl;
+  let data = null;
+  let directError = null;
+  try {
+    data = await resolveThreadsDirect(normalizedUrl);
+  } catch (error) {
+    directError = error;
+    console.warn('[threads-resolve] direct failed:', error.message);
+  }
+  if (!data) {
+    try {
+      data = await resolveViaEasyDownThreads(normalizedUrl);
+    } catch (error) {
+      console.warn('[threads-resolve] easydown fallback failed:', error.message);
+    }
+  }
+  if (!data) {
+    data = await tryYtDlpFallback('threads', normalizedUrl, 'threads-resolve');
+  }
+  if (!data) {
+    const message =
+      directError && directError.status === 404
+        ? directError.message
+        : 'Could not read this post. It may be private, deleted, or require login.';
+    throw new ApiError(
+      directError && directError.status === 404 ? 404 : 502,
+      message,
+      directError && directError.status === 404 ? 'UNAVAILABLE' : 'NO_MEDIA'
+    );
+  }
+  return data;
+}
+
+async function resolveVkMedia(info) {
+  const normalizedUrl = info.normalizedUrl;
+  let data = null;
+  let directError = null;
+  try {
+    data = await resolveVkDirect(normalizedUrl);
+  } catch (error) {
+    directError = error;
+    console.warn('[vk-resolve] direct failed:', error.message);
+  }
+  if (!data) {
+    try {
+      data = await resolveViaVkAdapters(normalizedUrl);
+    } catch (error) {
+      console.warn('[vk-resolve] vk adapters failed:', error.message);
+    }
+  }
+  if (!data) {
+    data = await tryYtDlpFallback('vk', normalizedUrl, 'vk-resolve');
+  }
+  if (!data) {
+    if (directError instanceof ApiError) throw directError;
+    throw new ApiError(
+      502,
+      'Could not read this VK video. It may be private, deleted, or region-locked.',
+      'NO_MEDIA'
+    );
+  }
+  return data;
+}
+
+async function resolveVimeoMedia(info) {
+  const normalizedUrl = info.normalizedUrl;
+  let data = null;
+  let directError = null;
+  try {
+    data = await resolveVimeoDirect(normalizedUrl);
+  } catch (error) {
+    directError = error;
+    console.warn('[vimeo-resolve] direct failed:', error.message);
+  }
+  if (!data) {
+    try {
+      data = await resolveViaVimeoOfficial(normalizedUrl);
+    } catch (error) {
+      console.warn('[vimeo-resolve] official api fallback failed:', error.message);
+    }
+  }
+  if (!data) {
+    data = await tryYtDlpFallback('vimeo', normalizedUrl, 'vimeo-resolve');
+  }
+  if (!data) {
+    if (directError instanceof ApiError) throw directError;
+    throw new ApiError(
+      502,
+      'Could not read this Vimeo video. It may be private, deleted, or region-locked.',
+      'NO_MEDIA'
+    );
+  }
+  return data;
+}
+
+async function resolveDailymotionMedia(info) {
+  const normalizedUrl = info.normalizedUrl;
+  let data = null;
+  let directError = null;
+  try {
+    data = await resolveDailymotionDirect(normalizedUrl);
+  } catch (error) {
+    directError = error;
+    console.warn('[dailymotion-resolve] direct failed:', error.message);
+  }
+  if (!data) {
+    try {
+      data = await resolveViaDailymotionOfficial(normalizedUrl);
+    } catch (error) {
+      console.warn('[dailymotion-resolve] official api fallback failed:', error.message);
+    }
+  }
+  if (!data) {
+    data = await tryYtDlpFallback('dailymotion', normalizedUrl, 'dailymotion-resolve');
+  }
+  if (!data) {
+    if (directError instanceof ApiError) throw directError;
+    throw new ApiError(
+      502,
+      'Could not read this Dailymotion video. It may be private, deleted, or region-locked.',
+      'NO_MEDIA'
+    );
+  }
+  return data;
+}
+
+async function handleResolve(req, res, requestUrl) {
+  const raw = requestUrl.searchParams.get('url') || '';
+  const prepared = prepareSocialResolve(
+    req, raw, 'tiktok',
+    'Paste a TikTok link to get started.',
+    'That doesn’t look like a TikTok link. Try something like https://www.tiktok.com/@user/video/123…',
+    'resolve'
+  );
+  const info = await expandSocialInfoSafely(prepared, 'resolve');
+  const data = await resolveWithCache(info, resolveTikTokMedia, 'tiktok');
   sendJson(res, req, 200, data);
+}
+
+async function handlePinterestResolve(req, res, requestUrl) {
+  const raw = requestUrl.searchParams.get('url') || '';
+  const prepared = prepareSocialResolve(
+    req, raw, 'pinterest',
+    'Paste a Pinterest link to get started.',
+    'That doesn’t look like a Pinterest link. Try something like https://www.pinterest.com/pin/123…',
+    'pinterest-resolve'
+  );
+  const info = await expandSocialInfoSafely(prepared, 'pinterest-resolve');
+  const data = await resolveWithCache(info, resolvePinterestMedia, 'pinterest');
+  sendJson(res, req, 200, data);
+}
+
+async function handleFacebookResolve(req, res, requestUrl) {
+  const raw = requestUrl.searchParams.get('url') || '';
+  const prepared = prepareSocialResolve(
+    req, raw, 'facebook',
+    'Paste a Facebook link to get started.',
+    'That doesn’t look like a Facebook link. Try something like https://www.facebook.com/watch/?v=123…',
+    'facebook-resolve'
+  );
+  const info = await expandSocialInfoSafely(prepared, 'facebook-resolve');
+  const data = await resolveWithCache(info, resolveFacebookMedia, 'facebook');
+  sendJson(res, req, 200, data);
+}
+
+async function handleThreadsResolve(req, res, requestUrl) {
+  const raw = requestUrl.searchParams.get('url') || '';
+  const prepared = prepareSocialResolve(
+    req, raw, 'threads',
+    'Paste a Threads link to get started.',
+    'That doesn’t look like a Threads post link. Try something like https://www.threads.com/@user/post/ABC123…',
+    'threads-resolve'
+  );
+  const info = await expandSocialInfoSafely(prepared, 'threads-resolve');
+  const data = await resolveWithCache(info, resolveThreadsMedia, 'threads');
+  sendJson(res, req, 200, data);
+}
+
+async function handleInstagramResolve(req, res, requestUrl) {
+  const raw = requestUrl.searchParams.get('url') || '';
+  const prepared = prepareSocialResolve(
+    req, raw, 'instagram',
+    'Paste an Instagram link to get started.',
+    'That doesn’t look like an Instagram post link. Try something like https://www.instagram.com/p/ABC123… or /reel/ABC123…',
+    'instagram-resolve'
+  );
+  const info = await expandSocialInfoSafely(prepared, 'instagram-resolve');
+  const data = await resolveWithCache(info, resolveInstagramMedia, 'instagram');
+  sendJson(res, req, 200, data);
+}
+
+/* ------------------------------------------------------------------ */
+/* Unified v1 API (adapters over the existing resolvers)               */
+/* ------------------------------------------------------------------ */
+
+function sendV1Error(res, req, status, code, message) {
+  sendJson(res, req, status, {
+    success: false,
+    ok: false,
+    error: { code: code || 'ERROR', message },
+    message,
+  });
+}
+
+async function handleV1Resolve(req, res, requestUrl) {
+  const raw =
+    requestUrl.searchParams.get('url') ||
+    requestUrl.searchParams.get('link') ||
+    '';
+  const started = Date.now();
+  try {
+    if (!String(raw || '').trim()) {
+      return sendV1Error(res, req, 400, 'INVALID_URL', 'Please enter a valid social media URL.');
+    }
+    if (String(raw).length > 2048) {
+      return sendV1Error(res, req, 400, 'INVALID_URL', 'That link is too long. Please paste the full link from the app.');
+    }
+    if (isRateLimited(req)) {
+      return sendV1Error(res, req, 429, 'SERVICE_BUSY', 'Too many requests — wait a minute and try again.');
+    }
+    const prepared = normalizeSocialUrl(raw);
+    if (!prepared) {
+      return sendV1Error(
+        res, req, 400, 'INVALID_URL',
+        'Please enter a valid supported media URL.'
+      );
+    }
+    const resolvers = {
+      tiktok: resolveTikTokMedia,
+      instagram: resolveInstagramMedia,
+      facebook: resolveFacebookMedia,
+      pinterest: resolvePinterestMedia,
+      threads: resolveThreadsMedia,
+      vk: resolveVkMedia,
+      vimeo: resolveVimeoMedia,
+      dailymotion: resolveDailymotionMedia,
+    };
+    if (!resolvers[prepared.platform]) {
+      return sendV1Error(
+        res, req, 400, 'UNSUPPORTED_PLATFORM',
+        'Please enter a valid supported media URL.'
+      );
+    }
+    const info = await expandSocialInfoSafely(prepared, 'v1-resolve');
+    const resolver = resolvers[info.platform] || resolvers[prepared.platform];
+    const data = await resolveWithCache(info, resolver, info.platform);
+    logResolution({
+      platform: info.platform, mediaType: data.mediaType,
+      service: data.engine || data.source || 'v1', status: 200,
+      durationMs: Date.now() - started,
+    });
+    return sendJson(res, req, 200, data);
+  } catch (error) {
+    if (error instanceof ApiError) {
+      return sendV1Error(res, req, error.status, error.code || 'ERROR', error.message);
+    }
+    console.error('[v1-resolve]', error);
+    return sendV1Error(res, req, 500, 'INTERNAL_ERROR', 'Something went wrong on our side. Please try again.');
+  }
+}
+
+// GET /api/v1/file?url=<media url>&dl=1&fn=<name>
+// Thin adapter over the hardened /api/media proxy: the download is
+// streamed, only allow-listed HTTPS media hosts are reachable, every
+// redirect hop is re-validated, and Range requests pass through.
+async function handleV1File(req, res, requestUrl) {
+  const adapted = new URL(requestUrl.href, 'https://localhost');
+  if (!adapted.searchParams.get('u')) {
+    const candidate =
+      adapted.searchParams.get('url') ||
+      adapted.searchParams.get('file') ||
+      adapted.searchParams.get('fileUrl') ||
+      '';
+    if (candidate) adapted.searchParams.set('u', candidate);
+  }
+  return handleMedia(req, res, adapted);
+}
+
+function handleV1Health(req, res) {
+  sendJson(res, req, 200, {
+    success: true,
+    ok: true,
+    status: 'ok',
+    uptime: Math.round(process.uptime()),
+    timestamp: new Date().toISOString(),
+  });
 }
 
 async function handleVkResolve(req, res, requestUrl) {
   const raw = requestUrl.searchParams.get('url') || '';
-  if (!raw.trim()) throw new ApiError(400, 'Paste a VK video link to get started.');
-  if (raw.length > 2048) throw new ApiError(400, 'That link is too long.');
-  if (isRateLimited(req)) {
-    throw new ApiError(429, 'Too many requests — wait a minute and try again.');
-  }
-
-  const target = extractVkUrl(raw);
-  if (!target) {
-    throw new ApiError(
-      400,
-      'That doesn’t look like a VK video link. Try something like https://vk.com/video-123_456'
-    );
-  }
-
-  let data;
-  try {
-    data = await resolveVkDirect(target.href);
-  } catch (error) {
-    console.warn('[vk-resolve] failed:', error.message);
-    if (error instanceof ApiError) throw error;
-    throw new ApiError(
-      502,
-      'Could not read this VK video. It may be private, deleted, or region-locked.'
-    );
-  }
+  const prepared = prepareSocialResolve(
+    req, raw, 'vk',
+    'Paste a VK video link to get started.',
+    'That doesn’t look like a VK video link. Try something like https://vk.com/video-123_456',
+    'vk-resolve'
+  );
+  const info = await expandSocialInfoSafely(prepared, 'vk-resolve');
+  const data = await resolveWithCache(info, resolveVkMedia, 'vk');
   sendJson(res, req, 200, data);
 }
 
 async function handleVimeoResolve(req, res, requestUrl) {
   const raw = requestUrl.searchParams.get('url') || '';
-  if (!raw.trim()) throw new ApiError(400, 'Paste a Vimeo link to get started.');
-  if (raw.length > 2048) throw new ApiError(400, 'That link is too long.');
-  if (isRateLimited(req)) {
-    throw new ApiError(429, 'Too many requests — wait a minute and try again.');
-  }
-
-  const target = extractVimeoUrl(raw);
-  if (!target) {
-    throw new ApiError(
-      400,
-      'That doesn’t look like a Vimeo link. Try something like https://vimeo.com/123456789'
-    );
-  }
-
-  let data;
-  try {
-    data = await resolveVimeoDirect(target.href);
-  } catch (error) {
-    console.warn('[vimeo-resolve] failed:', error.message);
-    if (error instanceof ApiError) throw error;
-    throw new ApiError(
-      502,
-      'Could not read this Vimeo video. It may be private, deleted, or region-locked.'
-    );
-  }
+  const prepared = prepareSocialResolve(
+    req, raw, 'vimeo',
+    'Paste a Vimeo link to get started.',
+    'That doesn’t look like a Vimeo link. Try something like https://vimeo.com/123456789',
+    'vimeo-resolve'
+  );
+  const info = await expandSocialInfoSafely(prepared, 'vimeo-resolve');
+  const data = await resolveWithCache(info, resolveVimeoMedia, 'vimeo');
   sendJson(res, req, 200, data);
 }
 
 async function handleDailymotionResolve(req, res, requestUrl) {
   const raw = requestUrl.searchParams.get('url') || '';
-  if (!raw.trim()) throw new ApiError(400, 'Paste a Dailymotion link to get started.');
-  if (raw.length > 2048) throw new ApiError(400, 'That link is too long.');
-  if (isRateLimited(req)) {
-    throw new ApiError(429, 'Too many requests — wait a minute and try again.');
-  }
-
-  const target = extractDailymotionUrl(raw);
-  if (!target) {
-    throw new ApiError(
-      400,
-      'That doesn’t look like a Dailymotion link. Try something like https://www.dailymotion.com/video/x7tgad0'
-    );
-  }
-
-  let data;
-  try {
-    data = await resolveDailymotionDirect(target.href);
-  } catch (error) {
-    console.warn('[dailymotion-resolve] failed:', error.message);
-    if (error instanceof ApiError) throw error;
-    throw new ApiError(
-      502,
-      'Could not read this Dailymotion video. It may be private, deleted, or region-locked.'
-    );
-  }
+  const prepared = prepareSocialResolve(
+    req, raw, 'dailymotion',
+    'Paste a Dailymotion link to get started.',
+    'That doesn’t look like a Dailymotion link. Try something like https://www.dailymotion.com/video/x7tgad0',
+    'dailymotion-resolve'
+  );
+  const info = await expandSocialInfoSafely(prepared, 'dailymotion-resolve');
+  const data = await resolveWithCache(info, resolveDailymotionMedia, 'dailymotion');
   sendJson(res, req, 200, data);
 }
 
@@ -4991,7 +7683,11 @@ async function handleMedia(req, res, requestUrl) {
     } catch {
       continue;
     }
-    if (parsed.protocol === 'https:' && isAllowedMediaHost(parsed.hostname)) {
+    if (
+      parsed.protocol === 'https:' &&
+      !isPrivateOrLocalHost(parsed.hostname) &&
+      isAllowedMediaHost(parsed.hostname)
+    ) {
       targets.push(parsed);
     }
   }
@@ -5022,7 +7718,14 @@ async function handleMedia(req, res, requestUrl) {
     accept: '*/*',
     'accept-language': 'en-US,en;q=0.9',
   };
-  if (req.headers.range) headers.range = req.headers.range;
+  // Only well-formed byte ranges are forwarded; anything else is dropped
+  // so a crafted Range header cannot smuggle odd values upstream.
+  if (
+    typeof req.headers.range === 'string' &&
+    /^bytes=\d*-\d*(?:\s*,\s*\d*-\d*)*$/.test(req.headers.range.trim())
+  ) {
+    headers.range = req.headers.range.trim();
+  }
 
   let upstream = null;
   let chosen = null;
@@ -5030,26 +7733,61 @@ async function handleMedia(req, res, requestUrl) {
 
   for (const target of targets) {
     try {
-      const candidate = await fetch(target, {
-        headers: {
-          ...headers,
-          referer: isPinterestCdnHost(target.hostname)
-            ? 'https://www.pinterest.com/'
-            : isThreadsCdnHost(target.hostname)
-              ? 'https://www.threads.com/'
-              : isFacebookCdnHost(target.hostname)
-                ? 'https://www.facebook.com/'
-                : isVkCdnHost(target.hostname)
-                  ? 'https://vk.com/'
-                  : isVimeoCdnHost(target.hostname)
-                    ? 'https://vimeo.com/'
-                    : isDailymotionCdnHost(target.hostname)
-                      ? 'https://www.dailymotion.com/'
-                      : 'https://www.tiktok.com/',
-        },
-        redirect: 'follow',
-        signal: mediaAbort.signal,
-      });
+      // Manual redirect handling: fetch() with redirect:'follow' would
+      // happily chase a token-service redirect into an internal address
+      // before we could inspect it. Every hop is re-validated here.
+      let current = target;
+      let candidate = null;
+      for (let hop = 0; hop <= MAX_SHORT_LINK_REDIRECTS; hop += 1) {
+        candidate = await fetch(current, {
+          headers: {
+            ...headers,
+            referer: isPinterestCdnHost(current.hostname)
+              ? 'https://www.pinterest.com/'
+              : isThreadsCdnHost(current.hostname)
+                ? 'https://www.threads.com/'
+                : isFacebookCdnHost(current.hostname) || isSnapCdnHost(current.hostname)
+                  ? 'https://www.facebook.com/'
+                  : isVkCdnHost(current.hostname)
+                    ? 'https://vk.com/'
+                    : isVimeoCdnHost(current.hostname)
+                      ? 'https://vimeo.com/'
+                      : isDailymotionCdnHost(current.hostname)
+                        ? 'https://www.dailymotion.com/'
+                        : 'https://www.tiktok.com/',
+          },
+          redirect: 'manual',
+          signal: mediaAbort.signal,
+        });
+        const isRedirect = [301, 302, 303, 307, 308].includes(candidate.status);
+        const location = candidate.headers.get('location');
+        if (!isRedirect || !location) break;
+        await cancelResponseBody(candidate);
+        if (hop === MAX_SHORT_LINK_REDIRECTS) {
+          candidate = null;
+          break;
+        }
+        let next;
+        try {
+          next = new URL(location, current);
+        } catch {
+          candidate = null;
+          break;
+        }
+        next.protocol = 'https:';
+        if (
+          next.username ||
+          next.password ||
+          isPrivateOrLocalHost(next.hostname) ||
+          !isAllowedMediaHost(next.hostname)
+        ) {
+          console.warn('[media] blocked redirect to disallowed host', next.hostname);
+          candidate = null;
+          break;
+        }
+        current = next;
+      }
+      if (!candidate) continue;
       const type = (candidate.headers.get('content-type') || '').toLowerCase();
       const looksLikeError = /^(text\/html|application\/json|text\/plain)/.test(type);
       const acceptable = !looksLikeError && isAllowedMediaType(type);
@@ -5132,6 +7870,184 @@ async function handleMedia(req, res, requestUrl) {
   stream.pipe(res);
 }
 
+// yt-dlp signs some CDN URLs to its own cookie jar (TikTok does), so those
+// URLs cannot be replayed by the normal media proxy. Stream the bytes straight
+// from yt-dlp instead, using an unguessable server-side token instead of a
+// user-supplied URL. This keeps the route from becoming an open downloader.
+async function handleYtDlpMedia(req, res, requestUrl) {
+  const token = requestUrl.searchParams.get('t') || '';
+  const entry = getYtDlpMedia(token);
+  if (!entry) {
+    throw new ApiError(
+      404,
+      'This download link expired. Resolve the link again.'
+    );
+  }
+  if (!YT_DLP_PATH) {
+    throw new ApiError(503, 'yt-dlp is not available on this server.');
+  }
+
+  const ext = String(entry.ext || 'mp4')
+    .toLowerCase()
+    .replace(/^\./, '');
+  const contentType = YT_DLP_MEDIA_TYPES[ext] || 'video/mp4';
+  const download = requestUrl.searchParams.get('dl') === '1';
+  const requestedName = String(
+    requestUrl.searchParams.get('fn') || entry.filename || `video.${ext}`
+  );
+
+  res.setHeader('content-type', contentType);
+  res.setHeader('cache-control', 'no-store');
+  res.setHeader('accept-ranges', 'none');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (download) {
+    res.setHeader('content-disposition', contentDisposition(requestedName));
+  }
+
+  if (req.method === 'HEAD') {
+    res.statusCode = 200;
+    res.end();
+    return;
+  }
+
+  if (ytDlpStreams >= YT_DLP_MAX_STREAMS) {
+    throw new ApiError(
+      503,
+      'Too many media streams are active. Try again in a moment.'
+    );
+  }
+  ytDlpStreams += 1;
+
+  const args = [
+    '--ignore-config',
+    '--no-playlist',
+    '--no-warnings',
+    '--no-progress',
+    '--no-colors',
+    '--no-cache-dir',
+    '--socket-timeout',
+    '15',
+    '--retries',
+    '1',
+    '--extractor-retries',
+    '1',
+    '-o',
+    '-',
+  ];
+  if (YT_DLP_COOKIES) args.push('--cookies', YT_DLP_COOKIES);
+  if (entry.formatId) args.push('-f', entry.formatId);
+  args.push(entry.inputUrl);
+
+  let child;
+  try {
+    child = spawn(YT_DLP_PATH, args, {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    ytDlpStreams = Math.max(0, ytDlpStreams - 1);
+    throw new ApiError(502, `Could not start yt-dlp: ${error.message}`);
+  }
+
+  let finished = false;
+  let headerSent = false;
+  let stderr = '';
+  let timer;
+
+  const cleanup = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    ytDlpStreams = Math.max(0, ytDlpStreams - 1);
+  };
+  const kill = () => {
+    try {
+      child.kill();
+    } catch {
+      /* already gone */
+    }
+  };
+
+  res.once('close', () => {
+    if (!res.writableEnded) kill();
+  });
+
+  child.stderr.on('data', (chunk) => {
+    stderr = (stderr + chunk.toString('utf8')).slice(-4000);
+  });
+
+  const firstChunk = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      kill();
+      reject(new Error('yt-dlp timed out'));
+    }, MEDIA_TIMEOUT_MS);
+    timer.unref();
+
+    child.stdout.once('data', resolve);
+    child.once('error', reject);
+    child.once('close', (code) => {
+      if (headerSent) return;
+      const detail =
+        stderr
+          .trim()
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .pop() || '';
+      reject(
+        new Error(
+          `yt-dlp exited with code ${code}${
+            detail ? `: ${detail.slice(0, 200)}` : ''
+          }`
+        )
+      );
+    });
+  });
+
+  let first;
+  try {
+    first = await firstChunk;
+  } catch (error) {
+    cleanup();
+    kill();
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    console.warn('[ytdlp-media] failed:', error.message);
+    throw new ApiError(
+      502,
+      'Could not download this video with yt-dlp. Try again in a moment.'
+    );
+  }
+
+  res.statusCode = 200;
+  headerSent = true;
+  res.write(first);
+
+  child.stdout.on('data', (chunk) => {
+    if (!res.write(chunk)) child.stdout.pause();
+  });
+  res.on('drain', () => child.stdout.resume());
+  child.stdout.on('error', () => {
+    cleanup();
+    res.destroy();
+  });
+  child.stdout.on('end', () => {
+    cleanup();
+    if (!res.writableEnded) res.end();
+  });
+  child.on('close', () => {
+    cleanup();
+    if (!res.writableEnded) res.end();
+  });
+  child.on('error', (error) => {
+    console.warn('[ytdlp-media] stream failed:', error.message);
+    cleanup();
+    res.destroy();
+  });
+}
+
 function isAllowedMediaHost(hostname) {
   const host = String(hostname || '').toLowerCase();
   return MEDIA_SUFFIXES.some((suffix) => host === suffix || host.endsWith('.' + suffix));
@@ -5150,6 +8066,11 @@ function isFacebookCdnHost(hostname) {
     host === 'fbsbx.com' ||
     host.endsWith('.fbsbx.com')
   );
+}
+
+function isSnapCdnHost(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  return host === 'snapcdn.app' || host.endsWith('.snapcdn.app');
 }
 
 function isVkCdnHost(hostname) {
@@ -5296,6 +8217,22 @@ async function handleRequest(req, res) {
       }
       return sendJson(res, req, 200, { ok: true, uptime: Math.round(process.uptime()) });
     }
+    if (requestUrl.pathname === '/api/v1/health') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return methodNotAllowed(res, req, 'GET, HEAD');
+      }
+      return handleV1Health(req, res);
+    }
+    if (requestUrl.pathname === '/api/v1/resolve') {
+      if (req.method !== 'GET') return methodNotAllowed(res, req, 'GET');
+      return await handleV1Resolve(req, res, requestUrl);
+    }
+    if (requestUrl.pathname === '/api/v1/file') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return methodNotAllowed(res, req, 'GET, HEAD');
+      }
+      return await handleV1File(req, res, requestUrl);
+    }
     if (requestUrl.pathname === '/api/resolve') {
       if (req.method !== 'GET') return methodNotAllowed(res, req, 'GET');
       return await handleResolve(req, res, requestUrl);
@@ -5343,6 +8280,12 @@ async function handleRequest(req, res) {
         return methodNotAllowed(res, req, 'GET, HEAD');
       }
       return await handleMedia(req, res, requestUrl);
+    }
+    if (requestUrl.pathname === '/api/ytdlp/media') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return methodNotAllowed(res, req, 'GET, HEAD');
+      }
+      return await handleYtDlpMedia(req, res, requestUrl);
     }
     if (requestUrl.pathname === '/robots.txt') {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -5428,29 +8371,8 @@ function shutdown(signal) {
 }
 
 function start() {
-  const proxyEnv = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
-  if (proxyEnv) {
-    try {
-      const proxyUrl = new URL(proxyEnv);
-      console.log(`  Outbound proxy: ${proxyUrl.protocol}//${proxyUrl.host}`);
-    } catch {
-      console.warn('  HTTPS_PROXY/HTTP_PROXY is not a valid proxy URL.');
-    }
-    if (
-      process.env.NODE_USE_ENV_PROXY !== '1' &&
-      !process.execArgv.includes('--use-env-proxy')
-    ) {
-      console.warn(
-        '  Proxy env vars are set but NODE_USE_ENV_PROXY is not enabled; ' +
-          'Node fetch will ignore them.'
-      );
-    }
-  } else if (isKoyebHosted()) {
-    console.log(
-      '  Koyeb detected. TikTok and Instagram block datacenter IPs; set ' +
-        'HTTPS_PROXY to a residential proxy if those tools fail.'
-    );
-  }
+  console.log(`  yt-dlp fallback: ${YT_DLP_PATH || 'disabled'}`);
+  if (YT_DLP_COOKIES) console.log(`  yt-dlp cookies: ${YT_DLP_COOKIES}`);
 
   server.listen(PORT, HOST, () => {
     const shown = HOST === '0.0.0.0' ? 'localhost' : HOST;
@@ -5538,8 +8460,14 @@ module.exports = {
   mapInstagramMedia,
   shouldTrustProxy,
   isKoyebHosted,
-  isVercelHosted,
   resolvePublicOrigin,
+  mapYtDlpInfo,
+  pickYtDlpVideo,
+  pickYtDlpAudio,
+  pickYtDlpVideoFormat,
+  pickYtDlpAudioFormat,
+  isDirectYtDlpFormat,
+  isAllowedYtDlpMediaUrl,
   handleRequest,
   isVkHost,
   extractVkUrl,
@@ -5564,6 +8492,31 @@ module.exports = {
   parseVideoSeconds,
   isVkCdnHost,
   normalizeAdsenseClient,
+  normalizeSocialUrl,
+  detectSocialPlatform,
+  expandSocialShortLink,
+  isPrivateOrLocalHost,
+  enrichUnifiedResponse,
+  resolveViaSnapSave,
+  resolveViaFbDownloader,
+  resolveViaGenericApi,
+  resolveViaGetInSaver,
+  resolveViaInterApi,
+  resolveViaEasyDownThreads,
+  resolveViaVimeoOfficial,
+  resolveViaDailymotionOfficial,
+  resolveViaVkAdapters,
+  resolvePinterestMedia,
+  resolveThreadsMedia,
+  resolveVkMedia,
+  resolveVimeoMedia,
+  resolveDailymotionMedia,
+  decodeSnapSaveResponse,
+  unpackPackedScript,
+  parseFbDownloaderHtml,
+  handleV1Resolve,
+  handleV1File,
+  handleV1Health,
   buildAdsTxt,
   buildRobotsTxt,
   buildSitemap,

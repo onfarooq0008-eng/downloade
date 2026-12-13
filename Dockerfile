@@ -1,19 +1,33 @@
 # syntax=docker/dockerfile:1
 
 # TokGrab has no npm dependencies, so the image only needs the Node runtime.
-# Node 24 is on an active LTS line and satisfies the engines field (>=18).
+# Node 24 is on an active LTS line.
 FROM node:24-alpine
 
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
-    PORT=3000 \
-    NODE_USE_ENV_PROXY=1 \
-    NO_PROXY=127.0.0.1,localhost
+    PORT=3000
 
 WORKDIR /app
 
+# Install the optional yt-dlp fallback for the architecture being built. The
+# native resolvers still handle every request first; yt-dlp is only used when a
+# native resolver fails. Alpine uses musl, so pick the musllinux builds.
+ARG TARGETARCH
+RUN apk add --no-cache curl ca-certificates && \
+    case "${TARGETARCH:-$(uname -m)}" in \
+      amd64|x86_64) YT_DLP_ASSET=yt-dlp_musllinux ;; \
+      arm64|aarch64) YT_DLP_ASSET=yt-dlp_musllinux_aarch64 ;; \
+      *) YT_DLP_ASSET= ;; \
+    esac && \
+    if [ -n "${YT_DLP_ASSET}" ]; then \
+      curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/${YT_DLP_ASSET}" \
+        -o /usr/local/bin/yt-dlp && \
+      chmod 755 /usr/local/bin/yt-dlp; \
+    fi
+
 # Copy only what the server needs at runtime.
-# tools/ (the bundled Windows Node runtime) is excluded via .dockerignore.
+# tools/ (portable Windows Node.js and yt-dlp.exe) is excluded via .dockerignore.
 COPY package.json ./
 COPY server.js ./
 COPY public ./public

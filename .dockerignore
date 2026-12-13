@@ -2,14 +2,9 @@
 tools/
 test/
 node_modules/
-api/
-vercel.json
-vercel-build.js
-.vercel/
-.vercelignore
-vercel-static/
 npm-debug.log*
 *.log
+*.zip
 .git/
 .gitignore
 .gitattributes

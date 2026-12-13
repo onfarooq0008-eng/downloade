@@ -13,10 +13,9 @@ services:
       # Set TRUST_PROXY=1 only when Caddy/Nginx sits in front of the app.
       # Leave unset to auto-detect Koyeb; set 0 to force it off.
       TRUST_PROXY: "${TRUST_PROXY:-}"
-      # Optional outbound proxy for TikTok/Instagram on cloud IPs.
-      HTTPS_PROXY: "${HTTPS_PROXY:-}"
-      HTTP_PROXY: "${HTTP_PROXY:-}"
-      NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost}"
+      # Optional yt-dlp fallback configuration.
+      YT_DLP_PATH: "${YT_DLP_PATH:-yt-dlp}"
+      YT_DLP_COOKIES: "${YT_DLP_COOKIES:-}"
     read_only: true
     security_opt:
       - no-new-privileges:true

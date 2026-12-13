@@ -1,7 +1,5 @@
 node_modules/
 tools/
-.vercel/
-vercel-static/
 .env
 *.log
 *.zip

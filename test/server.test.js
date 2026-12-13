@@ -49,8 +49,12 @@ const {
   mapInstagramMedia,
   shouldTrustProxy,
   isKoyebHosted,
-  isVercelHosted,
   resolvePublicOrigin,
+  mapYtDlpInfo,
+  pickYtDlpVideo,
+  pickYtDlpAudio,
+  isDirectYtDlpFormat,
+  isAllowedYtDlpMediaUrl,
   isVkHost,
   extractVkUrl,
   normalizeVkVideoId,
@@ -1334,10 +1338,10 @@ test('isInstagramBlockedPage detects logins, rate limits and checkpoints', () =>
 });
 
 /* ------------------------------------------------------------------ */
-/* Deployment helpers (Koyeb / Vercel / proxy)                         */
+/* Deployment helpers (Koyeb / proxy)                                  */
 /* ------------------------------------------------------------------ */
 
-test('shouldTrustProxy auto-detects Koyeb and Vercel and respects overrides', () => {
+test('shouldTrustProxy auto-detects Koyeb and respects overrides', () => {
   assert.equal(shouldTrustProxy({}), false);
   assert.equal(shouldTrustProxy({ TRUST_PROXY: '1' }), true);
   assert.equal(shouldTrustProxy({ TRUST_PROXY: 'true' }), true);
@@ -1353,18 +1357,11 @@ test('shouldTrustProxy auto-detects Koyeb and Vercel and respects overrides', ()
     shouldTrustProxy({ TRUST_PROXY: '0', KOYEB_APP_NAME: 'tokgrab' }),
     false
   );
-  assert.equal(shouldTrustProxy({ VERCEL: '1' }), true);
-  assert.equal(shouldTrustProxy({ VERCEL_ENV: 'production' }), true);
-  assert.equal(shouldTrustProxy({ VERCEL_URL: 'tokgrab.vercel.app' }), true);
-  assert.equal(shouldTrustProxy({ TRUST_PROXY: '0', VERCEL: '1' }), false);
   assert.equal(isKoyebHosted({}), false);
   assert.equal(isKoyebHosted({ KOYEB_PUBLIC_DOMAIN: 'x.koyeb.app' }), true);
-  assert.equal(isVercelHosted({}), false);
-  assert.equal(isVercelHosted({ VERCEL: '1' }), true);
-  assert.equal(isVercelHosted({ VERCEL_URL: 'x.vercel.app' }), true);
 });
 
-test('resolvePublicOrigin prefers PUBLIC_ORIGIN, then Vercel, then Koyeb', () => {
+test('resolvePublicOrigin prefers PUBLIC_ORIGIN over Koyeb', () => {
   assert.equal(resolvePublicOrigin({}), '');
   assert.equal(
     resolvePublicOrigin({ PUBLIC_ORIGIN: 'https://tokgrab.example.com/' }),
@@ -1378,7 +1375,6 @@ test('resolvePublicOrigin prefers PUBLIC_ORIGIN, then Vercel, then Koyeb', () =>
     resolvePublicOrigin({
       PUBLIC_ORIGIN: 'https://custom.example.com',
       KOYEB_PUBLIC_DOMAIN: 'tokgrab.koyeb.app',
-      VERCEL_PROJECT_PRODUCTION_URL: 'tokgrab.vercel.app',
     }),
     'https://custom.example.com'
   );
@@ -1386,30 +1382,186 @@ test('resolvePublicOrigin prefers PUBLIC_ORIGIN, then Vercel, then Koyeb', () =>
     resolvePublicOrigin({ KOYEB_PUBLIC_DOMAIN: 'https://tokgrab.koyeb.app/' }),
     'https://tokgrab.koyeb.app'
   );
+});
+
+
+/* ------------------------------------------------------------------ */
+/* yt-dlp fallback mapping                                             */
+/* ------------------------------------------------------------------ */
+
+test('yt-dlp mapping picks the best direct MP4 and audio track', () => {
+  const info = {
+    id: '7106594312292453675',
+    title: 'Test clip',
+    description: 'A description',
+    duration: 24,
+    timestamp: 1700000000,
+    uploader: 'Creator Name',
+    uploader_id: '@creator',
+    webpage_url: 'https://www.tiktok.com/@creator/video/7106594312292453675',
+    thumbnail: 'https://p16-common-sign.tiktokcdn.com/thumb.jpg',
+    view_count: 1200,
+    like_count: 34,
+    comment_count: 5,
+    formats: [
+      {
+        format_id: 'audio',
+        url: 'https://v77.tiktokcdn.com/audio.m4a',
+        ext: 'm4a',
+        vcodec: 'none',
+        acodec: 'mp4a.40.2',
+        abr: 128,
+      },
+      {
+        format_id: 'hls-720',
+        url: 'https://v19.tiktokcdn.com/video.m3u8',
+        ext: 'mp4',
+        vcodec: 'avc1',
+        acodec: 'mp4a.40.2',
+        height: 720,
+        protocol: 'm3u8_native',
+      },
+      {
+        format_id: 'download',
+        url: 'https://v19.tiktokcdn.com/watermarked.mp4',
+        ext: 'mp4',
+        vcodec: 'avc1',
+        acodec: 'mp4a.40.2',
+        height: 720,
+        tbr: 1200,
+        format_note: 'watermarked',
+      },
+      {
+        format_id: 'play',
+        url: 'https://v19-webapp-prime.tiktok.com/play.mp4',
+        ext: 'mp4',
+        vcodec: 'avc1',
+        acodec: 'mp4a.40.2',
+        height: 1080,
+        tbr: 2400,
+      },
+    ],
+  };
+
+  assert.equal(pickYtDlpVideo(info), info.formats[3].url);
+  assert.equal(pickYtDlpAudio(info), info.formats[0].url);
+
+  const mapped = mapYtDlpInfo(info, 'tiktok', info.webpage_url);
+  assert.ok(mapped);
+  assert.equal(mapped.ok, true);
+  assert.equal(mapped.source, 'tiktok');
+  assert.equal(mapped.engine, 'ytdlp');
+  assert.equal(mapped.type, 'video');
+  assert.equal(mapped.id, info.id);
+  assert.equal(mapped.title, 'Test clip');
+  assert.equal(mapped.description, 'A description');
+  assert.equal(mapped.duration, 24);
+  assert.equal(mapped.createdAt, 1700000000);
+  assert.equal(mapped.author.username, 'Creator Name');
+  assert.equal(mapped.author.nickname, 'Creator Name');
+  assert.equal(mapped.stats.plays, 1200);
+  assert.equal(mapped.stats.likes, 34);
+  assert.deepEqual(mapped.images, []);
+
+  const video = new URL(mapped.video.url, 'https://tokgrab.test');
+  assert.equal(video.pathname, '/api/ytdlp/media');
+  assert.ok(video.searchParams.get('t'));
+  const download = new URL(mapped.video.download, 'https://tokgrab.test');
+  assert.equal(download.pathname, '/api/ytdlp/media');
+  assert.equal(download.searchParams.get('t'), video.searchParams.get('t'));
+  assert.equal(download.searchParams.get('dl'), '1');
+  assert.match(download.searchParams.get('fn'), /\.mp4$/);
+  assert.ok(mapped.audio.url.startsWith('/api/ytdlp/media?t='));
+
+  const audio = new URL(mapped.audio.url, 'https://tokgrab.test');
+  assert.ok(audio.searchParams.get('t'));
+  assert.notEqual(audio.searchParams.get('t'), video.searchParams.get('t'));
+  assert.ok(mapped.cover.startsWith('/api/media?u='));
   assert.equal(
-    resolvePublicOrigin({ VERCEL_PROJECT_PRODUCTION_URL: 'tokgrab.vercel.app' }),
-    'https://tokgrab.vercel.app'
-  );
-  assert.equal(
-    resolvePublicOrigin({
-      VERCEL_PROJECT_PRODUCTION_URL: 'tokgrab.vercel.app',
-      VERCEL_URL: 'tokgrab-preview.vercel.app',
-    }),
-    'https://tokgrab.vercel.app'
-  );
-  assert.equal(
-    resolvePublicOrigin({ VERCEL_URL: 'tokgrab-preview.vercel.app' }),
-    'https://tokgrab-preview.vercel.app'
-  );
-  assert.equal(
-    resolvePublicOrigin({
-      VERCEL_PROJECT_PRODUCTION_URL: 'tokgrab.vercel.app',
-      KOYEB_PUBLIC_DOMAIN: 'tokgrab.koyeb.app',
-    }),
-    'https://tokgrab.vercel.app'
+    new URL(mapped.cover, 'https://tokgrab.test').searchParams.get('u'),
+    info.thumbnail
   );
 });
 
+test('yt-dlp ranking prefers H.264 and portrait resolution', () => {
+  const info = {
+    formats: [
+      {
+        format_id: 'h265-1080',
+        url: 'https://v19.tiktokcdn.com/hevc.mp4',
+        ext: 'mp4',
+        vcodec: 'bytevc1',
+        acodec: 'mp4a',
+        width: 1920,
+        height: 1080,
+      },
+      {
+        format_id: 'h264-540',
+        url: 'https://v19.tiktokcdn.com/avc.mp4',
+        ext: 'mp4',
+        vcodec: 'h264',
+        acodec: 'mp4a',
+        width: 1024,
+        height: 576,
+      },
+      {
+        format_id: 'portrait-720',
+        url: 'https://v19.tiktokcdn.com/portrait.webm',
+        ext: 'webm',
+        vcodec: 'vp9',
+        acodec: 'opus',
+        width: 1080,
+        height: 1920,
+      },
+    ],
+  };
+  assert.equal(pickYtDlpVideo(info), 'https://v19.tiktokcdn.com/avc.mp4');
+});
+
+test('yt-dlp mapping rejects HLS-only and unlisted CDN results', () => {
+  const hlsOnly = {
+    id: 'x',
+    formats: [
+      {
+        format_id: 'hls',
+        url: 'https://vod3.cf.dmcdn.net/sec2(abc)/video/1.m3u8',
+        ext: 'mp4',
+        vcodec: 'avc1',
+        acodec: 'mp4a',
+        protocol: 'm3u8_native',
+      },
+    ],
+  };
+  assert.equal(pickYtDlpVideo(hlsOnly), null);
+  assert.equal(mapYtDlpInfo(hlsOnly, 'dailymotion', 'https://dm.test/x'), null);
+
+  assert.equal(
+    isAllowedYtDlpMediaUrl('https://evil.example.com/video.mp4'),
+    false
+  );
+  assert.equal(
+    isAllowedYtDlpMediaUrl('https://v19.tiktokcdn.com/video.mp4'),
+    true
+  );
+  assert.equal(
+    isAllowedYtDlpMediaUrl('https://v19.tiktokcdn.com/video.mp4.m3u8'),
+    false
+  );
+  assert.equal(
+    isDirectYtDlpFormat({
+      url: 'https://v19.tiktokcdn.com/video.m3u8',
+      ext: 'mp4',
+    }),
+    false
+  );
+  assert.equal(
+    isDirectYtDlpFormat({
+      url: 'https://evil.example.com/video.mp4',
+      ext: 'mp4',
+    }),
+    false
+  );
+});
 
 test('VK URL helpers accept video and video_ext links only', () => {
   const url = extractVkUrl(
@@ -1863,6 +2015,17 @@ test('HTTP endpoints', async (t) => {
     `${base}/api/media?u=${encodeURIComponent('https://evil.example/x.mp4')}`
   );
   assert.equal(res.status, 403);
+
+  // yt-dlp streams are addressable only through server-issued tokens.
+  res = await fetch(`${base}/api/ytdlp/media?t=not-a-token`);
+  assert.equal(res.status, 404);
+  assert.match(res.headers.get('content-type'), /application\/json/);
+
+  res = await fetch(`${base}/api/ytdlp/media?t=not-a-token`, {
+    method: 'POST',
+  });
+  assert.equal(res.status, 405);
+  assert.equal(res.headers.get('allow'), 'GET, HEAD');
 
   // Static files reject non-GET/HEAD with an Allow header.
   res = await fetch(`${base}/`, { method: 'DELETE' });

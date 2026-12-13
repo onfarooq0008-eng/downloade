@@ -34,7 +34,8 @@ HTML/CSS/JS — no frameworks, no npm dependencies, no build step.
 - VK and VK Video MP4s from the public player parameters, highest quality first
 - Vimeo public and unlisted videos via the public API, with progressive MP4s
 - Dailymotion HLS assembly into a single MP4, with audio, streamed on the fly
-- No login, account, cookie, browser extension, or install required
+- No account required; optional cookies are only used by the yt-dlp fallback
+- No browser extension, build step, or npm install required
 - Responsive phone/tablet layouts, large tap targets, and in-flow media previews
 - Range requests pass through, so video previews can seek
 - In-memory rate limiting, strict security headers, and a host allow-listed
@@ -45,9 +46,22 @@ HTML/CSS/JS — no frameworks, no npm dependencies, no build step.
   ADS.txt
 - Keyword-rich “about this tool” copy and internal links between all eight tools
 - Cookie notice with Google Consent Mode v2 defaults
-- One-click Ubuntu/Debian VPS installer (Node.js + Nginx + Let's Encrypt)
+- One-click Ubuntu/Debian VPS installer (Node.js + yt-dlp + Nginx + Let's Encrypt)
 - Docker image (non-root, healthcheck, read-only friendly) and Compose file
-- Vercel adapter: one streaming function plus a static-asset build
+- Automatic yt-dlp fallback: every tool tries its native resolver first and
+  transparently falls back to yt-dlp when that fails
+- Mobile share links just work: Instagram, TikTok and Facebook links copied
+  straight from the apps are normalized (tracking parameters such as `cnvx`,
+  `igsh`, `utm_*`, `share_id` and `mibextid` removed, essential IDs such as
+  Facebook's `v` preserved), the platform and media type are detected from the
+  validated hostname, and short links (`vm.tiktok.com`, `vt.tiktok.com`,
+  `fb.watch`, `tiktok.com/t/`, `facebook.com/share/`, `instagram.com/share/`)
+  are expanded automatically — no manual link cleaning needed
+- Layered fallbacks per platform: native extraction → TikWM (TikTok) /
+  FBDownloader (Facebook) / SnapSave (Instagram, Facebook, TikTok) → optional
+  operator-configured JSON API → yt-dlp; responses carry both the existing
+  frontend shape and a unified v1 contract (`success`, `platform`,
+  `mediaType`, `originalUrl`, `normalizedUrl`, `metadata`, `media[]`)
 
 ## Run locally
 
@@ -71,6 +85,11 @@ node server.js
 Press `Ctrl+C` to stop the server. The default bind address is
 `127.0.0.1:3000`.
 
+The Windows launcher auto-detects `tools\yt-dlp.exe`. On other systems install
+yt-dlp from <https://github.com/yt-dlp/yt-dlp> or set `YT_DLP_PATH` to its
+location. Without yt-dlp the native resolvers still handle every tool; only the
+automatic second attempt is skipped.
+
 ### Tests
 
 ```bash
@@ -89,15 +108,34 @@ discovery files, and the HTTP surface.
 | `PORT` | `3000` | HTTP port |
 | `HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` inside Docker or on a VPS |
 | `OPEN_BROWSER` | unset | Set to `1` to open the browser automatically |
-| `TRUST_PROXY` | auto | Set to `1` behind a reverse proxy so rate limiting uses `X-Forwarded-For`. Auto-enabled on Koyeb (`KOYEB_*` env vars) and Vercel (`VERCEL*`); set `0` to force it off |
-| `HTTPS_PROXY` / `HTTP_PROXY` | unset | Outbound proxy for resolver and media requests. Node's built-in proxy support is enabled by the Docker image and the VPS installer, so a residential proxy fixes TikTok/Instagram IP blocks on cloud hosts (requires Node 24 or 22.21+) |
-| `NO_PROXY` | `127.0.0.1,localhost` | Comma-separated hosts that bypass the proxy. Add any platforms you do not want to route through it |
-| `MEDIA_TIMEOUT_MS` | `600000` | Max time for a proxied media download (10 minutes). The Vercel adapter lowers this to `290000` because Vercel Functions are capped at 300 seconds on the Hobby plan |
-| `PUBLIC_ORIGIN` | request host / Koyeb or Vercel domain | Canonical origin used in canonical links, Open Graph URLs, robots.txt, sitemap.xml, and consent config. Set this in production, e.g. `https://tokgrab.example.com`. On Koyeb, `KOYEB_PUBLIC_DOMAIN` is used automatically when unset; on Vercel, `VERCEL_PROJECT_PRODUCTION_URL` is used |
-| `NODE_USE_ENV_PROXY` | unset | Set to `1` to make Node's built-in `fetch` honor `HTTPS_PROXY`/`HTTP_PROXY`. The Dockerfile and VPS installer set it; set it manually on Vercel |
+| `TRUST_PROXY` | auto | Set to `1` behind a reverse proxy so rate limiting uses `X-Forwarded-For`. Auto-enabled on Koyeb (`KOYEB_*` env vars); set `0` to force it off |
+| `YT_DLP_PATH` | `yt-dlp` | Path to the yt-dlp binary used as the automatic fallback. Set to an empty string to disable the fallback |
+| `YT_DLP_COOKIES` | unset | Optional Netscape-format cookies file passed to yt-dlp. Helps with Instagram/Facebook posts that require a login |
+| `YT_DLP_TIMEOUT_MS` | `25000` | Maximum time for one yt-dlp extraction (5–120 seconds) |
+| `YT_DLP_CACHE_TTL_MS` | `120000` | How long a successful yt-dlp result is cached in memory |
+| `MEDIA_TIMEOUT_MS` | `600000` | Max time for a proxied media download (10 minutes) |
+| `PUBLIC_ORIGIN` | request host / Koyeb domain | Canonical origin used in canonical links, Open Graph URLs, robots.txt, sitemap.xml, and consent config. Set this in production, e.g. `https://tokgrab.example.com`. On Koyeb, `KOYEB_PUBLIC_DOMAIN` is used automatically when unset |
 | `ADSENSE_CLIENT` | unset | Google AdSense client ID, e.g. `ca-pub-1234567890123456` or `pub-...`. Enables the AdSense script, meta tag, consent script, `ads.txt` line, and CSP entries |
 | `GOOGLE_SITE_VERIFICATION` | unset | Search Console verification token(s), comma-separated. Injected as `<meta name="google-site-verification">` on every page |
 | `CONTACT_EMAIL` | `support@tokgrab.example` | Address shown on the contact, privacy, terms, and DMCA pages. Set a real mailbox before submitting to AdSense |
+| `EXPAND_TIMEOUT_MS` | `8000` | Per-hop timeout (3–20 s) when expanding TikTok/Facebook/Instagram short links |
+| `SNAPSAVE_TIMEOUT_MS` | `25000` | Timeout for the SnapSave fallback service (5–60 s) |
+| `FBDOWNLOADER_TIMEOUT_MS` | `25000` | Timeout for the FBDownloader fallback service (5–60 s) |
+| `GENERIC_API_TIMEOUT_MS` | `15000` | Timeout for an operator-configured generic JSON API (3–60 s) |
+| `RESOLVE_CACHE_TTL_MS` | `120000` | How long a **successful** TikTok/Facebook/Instagram resolution is cached in memory (0 disables). Failures are never cached |
+| `TIKTOK_API_URL_TEMPLATE` | unset | Optional TikWM-style JSON API for TikTok, e.g. `https://api.example.com/?url={url}`. Unset disables this layer |
+| `INSTAGRAM_API_URL_TEMPLATE` | unset | Same, for Instagram. There is no maintained public no-key equivalent of TikWM for Instagram/Facebook, so this is opt-in — point it at a service you trust or leave unset |
+| `FACEBOOK_API_URL_TEMPLATE` | unset | Same, for Facebook |
+| `PROVIDER_TIMEOUT_MS` | `45000` | Timeout for the credentialed provider adapters below (5–120 s) |
+| `GETINSAVER_API_KEY` | unset | GetInSaver API key for the Pinterest fallback (`POST developers.getinsaver.com/v1/resolve`, service `pinterest`). Paid prepaid credits — 20 free trial credits after email verification. Unset disables this layer; the native Pinterest resolver still works |
+| `INTERAPI_API_KEY` + `INTERAPI_ENABLED=1` | unset | Alternative Pinterest provider (InterAPI, paid per-response credits). Used only when deliberately enabled, after GetInSaver |
+| `VIMEO_ACCESS_TOKEN` / `VIMEO_CLIENT_ID` + `VIMEO_CLIENT_SECRET` | unset | Official Vimeo API credentials with `public`, `private` and `video_files` scopes. Download files are only returned for videos the account may access; unset disables this layer (public videos still resolve natively) |
+| `DAILYMOTION_CLIENT_ID` + `DAILYMOTION_CLIENT_SECRET` | unset | Dailymotion OAuth client credentials (`video.read`). The `/v2/videos/{id}/downloads` endpoint additionally requires an eligible **partner plan with the Stream URL add-on** — without it the adapter reports that permission requirement instead of failing obscurely. `DAILYMOTION_ACCESS_TOKEN` may be set instead of exchanging client credentials |
+| `VK_API_TOKEN` | unset | Official VK API token tried via `video.get` for accessible videos |
+| `VK_DOWNLOADER_API_KEY` + `VK_DOWNLOADER_API_BASE_URL` | unset | Optional third-party VK downloader API (base URL must be configured; no endpoint is hard-coded). Supports a `{url}` placeholder or a `?url=` query parameter |
+| `EASYDOWN_API_KEY` | unset | EasyDown API key for the Threads fallback (`POST api.easydown.org/api/v1/platforms/threads/parse`). Paid per-parse credits (2 per successful Threads parse). Unset disables this layer |
+
+See [`.env.example`](.env.example) for every variable with placeholders. Provider keys are read server-side only and never exposed to the browser; provider failures are not retried when they would waste paid credits (bad key, permission denied, invalid URL). Which integrations need paid accounts or partner permissions is summarized in [Provider credentials](#provider-credentials) below.
 
 Example:
 
@@ -210,7 +248,11 @@ After deploying:
 | `GET /api/vimeo/resolve?url=<vimeo link>` | Resolve a public or unlisted Vimeo video |
 | `GET /api/dailymotion/resolve?url=<dailymotion link>` | Resolve a public Dailymotion video |
 | `GET /api/dailymotion/media?id=<id>` | Assemble and stream a Dailymotion HLS video as MP4 |
+| `GET /api/v1/resolve?url=<any supported link>` | Unified resolver for all eight platforms: auto-detects the platform, normalizes and expands the link, and returns the unified v1 contract plus the legacy fields. The homepage input also uses this automatically for non-TikTok links |
+| `GET /api/v1/file?url=<media url>&dl=1&fn=<name>` | Same hardened streaming proxy as `/api/media` under the v1 name (`u=` also accepted) |
+| `GET /api/v1/health` | Health check (`{success, ok, status, uptime, timestamp}`) |
 | `GET /api/media?u=<url>&dl=1&fn=<name>` | Stream allow-listed media, optionally as a download |
+| `GET /api/ytdlp/media?t=<token>&dl=1&fn=<name>` | Stream a yt-dlp result through a short-lived server-side token |
 | `GET /api/health` | Health check |
 | `GET /ads.txt` | Generated AdSense seller record |
 | `GET /robots.txt` | Crawler rules plus sitemap URL |
@@ -220,12 +262,94 @@ Only supported platform hosts are proxied. The Pinterest ZIP endpoint rejects
 non-HTTPS URLs, non-Pinterest hosts, SVG/HTML responses, images over 20 MB, and
 archives over 100 MB. Threads and Instagram media are served from Meta's CDN
 (`fbcdn.net` / `cdninstagram.com`), which is also allow-listed. VK media uses
-`okcdn.ru` and `userapi.com`; Vimeo uses `player.vimeo.com` and `vimeocdn.com`;
-Dailymotion thumbnails and avatars use `dmcdn.net` while the video itself is
-assembled by the dedicated media route. Resolvers are limited to 20 requests per
-minute per IP.
+`okcdn.ru`, `userapi.com`, `vkuservideo.net`, `vk-cdn.net`, `vkuser.net` and
+`mycdn.me`; Vimeo uses `player.vimeo.com`, `vimeocdn.com` and
+`vod-progressive.akamaized.net`; Dailymotion thumbnails and avatars use
+`dmcdn.net` while the video itself is assembled by the dedicated media route.
+Resolvers are limited to 20 requests per minute per IP. The media proxy
+(`/api/media` and `/api/v1/file`) streams bytes without buffering whole files,
+forwards only well-formed `Range` requests, aborts upstream transfers when the
+client disconnects or `MEDIA_TIMEOUT_MS` elapses, and follows redirects
+manually — every hop must stay on an allow-listed HTTPS media host (including
+`snapcdn.app`, the SnapSave/FBDownloader token service, which redirects to the
+platform CDN). Expired upstream links surface as a clean 502 instead of a
+broken stream.
+
+Unified responses (`/api/v1/resolve`, and the TikTok/Facebook/Instagram legacy
+endpoints) carry `{success, platform, mediaType, originalUrl, normalizedUrl,
+metadata:{title, author, thumbnail}, media:[{type, quality, format, url,
+download, hasAudio}]}` alongside the legacy fields the current frontend
+consumes, so existing pages keep working unchanged. Errors are consistent
+plain-language messages with stable codes on the v1 API (`INVALID_URL`,
+`UNSUPPORTED_PLATFORM`, `UNAVAILABLE`, `NO_MEDIA`, `SERVICE_BUSY`,
+`SERVICE_ERROR`, `LINK_EXPANSION_FAILED`) — never raw HTML or stack traces.
 
 ## How it works
+
+### Mobile share links: normalization, detection and expansion
+
+Instagram, TikTok and Facebook links are processed by one centralized layer
+(`normalizeSocialUrl` / `expandSocialShortLink` in `server.js`) before any
+resolver runs, so users can paste links exactly as copied from the mobile apps:
+
+1. **Parse, don't string-edit.** The pasted text is scanned for the first
+   `http(s)://` URL and parsed with the WHATWG URL parser. Credentials in the
+   URL, non-default ports, localhost and private/internal IP hosts are rejected.
+2. **Detect by validated hostname.** Instagram (`instagram.com`, `instagr.am`),
+   TikTok (`tiktok.com` and subdomains) and Facebook (`facebook.com`, `fb.com`,
+   `fb.watch`, `fb.me`) are matched exactly or as subdomains of those domains,
+   so look-alikes such as `instagram.com.fake-site.com` never pass. The result
+   includes the platform, media type (`reel`, `post`, `video`, `carousel`,
+   `watch`, `public_video`, `shared`, `short_link`, …), the extracted media ID
+   and whether expansion is required.
+3. **Rebuild the canonical URL.** Tracking parameters (`cnvx`, `igsh`,
+   `utm_source`, `utm_medium`, `utm_campaign`, `share_id`, `mibextid`, `fbclid`,
+   `is_from_webapp`, …) and fragments are dropped; mobile hosts
+   (`m.facebook.com`, `m.tiktok.com`, `/reels/<id>`, `/<user>/reel/<id>`, …) are
+   canonicalized. Essential identifiers are preserved — Facebook's `v` (watch
+   video ID), `fbid` and `story_fbid` are kept on purpose.
+4. **Expand short links safely.** `vm.tiktok.com`, `vt.tiktok.com`,
+   `tiktok.com/t/…`, `fb.watch`, `facebook.com/share/…` and
+   `instagram.com/share/…` are followed with manual redirect handling: at most
+   five hops, an 8-second per-hop timeout (`EXPAND_TIMEOUT_MS`), HTTPS only,
+   every destination re-checked against the platform's approved hosts and the
+   private-IP block-list, and response bodies cancelled instead of downloaded.
+   If expansion fails, the resolvers still try the original link rather than
+   failing outright.
+
+Successful resolutions are cached in memory for two minutes
+(`RESOLVE_CACHE_TTL_MS`, 0 disables); failures and private content are never
+cached. Backend logs record the detected platform/media type, the normalized
+URL, whether expansion happened, the service that answered, its status and the
+resolution time — never cookies or credentials.
+
+### Resolver order: native first, public services second, yt-dlp last
+
+Every tool validates the link and runs its native resolver first. If that
+resolver fails or returns no downloadable media, platform-specific public
+services are tried next (TikWM and SnapSave for TikTok, FBDownloader then
+SnapSave for Facebook, SnapSave for Instagram, plus an optional
+operator-configured JSON API — see `*_API_URL_TEMPLATE`), and only then does
+TokGrab automatically start yt-dlp with `--dump-single-json --no-playlist
+--skip-download` and map its output into the same response shape the frontend
+already uses. The fallback only selects progressive MP4/WebM formats whose host
+is on the media allow-list, and HLS-only results are left to the native
+resolvers. Third-party calls use per-service timeouts, at most one retry with
+exponential backoff for transient failures, and small per-service concurrency
+caps. No downloadable URL is ever invented: every link returned comes from an
+actual resolver or service response and passes the media host allow-list.
+
+Some platforms (TikTok in particular) sign CDN URLs to the cookie jar that
+created them, so replaying those URLs through `/api/media` returns 403. TokGrab
+therefore registers each yt-dlp result under an unguessable in-memory token and
+streams the bytes from `/api/ytdlp/media`. The token expires after an hour, the
+route never accepts a user-supplied URL, and only four streams run at once. The
+trade-off is that yt-dlp streams do not support byte-range seeking; native
+results keep full seeking through `/api/media`.
+
+yt-dlp itself runs with a timeout, a two-process extraction cap, and a short
+in-memory result cache. When yt-dlp is missing entirely, every tool keeps
+working through its native resolver.
 
 ### TikTok
 
@@ -236,14 +360,20 @@ minute per IP.
    (`playAddr` / `bitrateInfo`) instead of the watermarked `downloadAddr`.
 4. Media is streamed through `/api/media` with the right `Referer`, so previews
    and downloads work without CORS or hotlink problems.
-5. If TikTok blocks the page read, the public tikwm.com resolver is used as a
-   fallback.
+5. If TikTok blocks the page read, the public tikwm.com resolver is used, then
+   SnapSave, then yt-dlp as the final fallback. Short links are expanded to
+   their canonical `@user/video/<id>` URL before any of this runs.
 
 ### Pinterest
 
 The server reads the pin's Redux state, JSON-LD, and Open Graph tags, then picks
 the original image or the best MP4. HLS-only pins are retried through Pinterest's
 widget endpoint. Carousels are zipped locally with a minimal ZIP writer.
+`pin.it` short links are expanded to the canonical pin before resolving. When
+native extraction fails and `GETINSAVER_API_KEY` is set, the pin is retried
+through GetInSaver's Pinterest API; InterAPI is tried afterwards only when
+`INTERAPI_ENABLED=1`. Both are paid services — see
+[Provider credentials](#provider-credentials).
 
 ### Facebook
 
@@ -258,6 +388,13 @@ Public photo posts are best-effort: if the page exposes an `og:image`, it is
 shown and downloadable. Many `/photo/?fbid=…` links now require a login, in
 which case the resolver returns a clear error instead of guessing.
 
+When the native extraction finds nothing, TokGrab falls back to FBDownloader
+(`POST https://fbdownloader.to/api/ajaxSearch`, with the session tokens read
+from its homepage at runtime), which returns SD/HD MP4 renditions of public
+videos and reels; SnapSave is tried next, then yt-dlp. `fb.watch` and
+`facebook.com/share/…` links are expanded to the canonical
+`watch/?v=<id>` / `reel/<id>` URL first, and the `v` parameter is never stripped.
+
 ### Threads
 
 Threads serves a login shell to ordinary anonymous requests, but link-preview
@@ -269,7 +406,11 @@ finds the object whose `code` matches the request. It then reads
 `/t/<code>` links resolve to the canonical post; `/share/<token>` links are
 retried with a mobile user agent so the redirect exposes the real code.
 Text-only posts, private posts, and posts that only link out to another
-platform are reported clearly instead of returning an unrelated video.
+platform are reported clearly instead of returning an unrelated video. When
+native parsing fails and `EASYDOWN_API_KEY` is configured, the post is retried
+through EasyDown's Threads API (paid per-parse credits); its size-variant
+images are collapsed to the best rendition per media item. Private or
+login-gated posts are never bypassed.
 
 ### Instagram
 
@@ -283,6 +424,14 @@ progressive `video_url`, the largest `display_resources` image, and
 used. Posts that only expose a streaming manifest without an MP4 return a clear
 "not available without a login" error.
 
+If Instagram blocks the server IP, the post is sent to SnapSave
+(`POST https://snapsave.app/action.php?lang=en`) as a fallback; its packed
+JavaScript response is decoded locally (never evaluated) and the download
+links are parsed from the resulting HTML. Instagram oEmbed is consulted only
+to fill a missing title/author and never gates the download. Private,
+deleted or login-gated posts get a clear error — private content is not and
+cannot be downloaded.
+
 ### VK
 
 VK video pages expose their player data through an internal AJAX endpoint
@@ -292,7 +441,12 @@ it, finds the object holding `player.params[0]`, and reads the direct MP4 URLs
 (`url240` through `url1440`), title, description, duration, author, cover and
 engagement counters. Media is proxied through `/api/media` with a VK referer;
 the highest rendition is tried first and lower ones act as fallbacks. Private,
-age-restricted, deleted, or region-locked videos return a clear error.
+age-restricted, deleted, or region-locked videos return a clear error. When
+native extraction fails, an official `video.get` call (`VK_API_TOKEN`) and/or
+an operator-configured third-party downloader API
+(`VK_DOWNLOADER_API_KEY` + `VK_DOWNLOADER_API_BASE_URL`) are tried as fallbacks;
+no downloader endpoint is hard-coded, and both layers are inert until
+configured. `vkvideo.ru` and `clip` links are normalized alongside `vk.com`.
 
 ### Vimeo
 
@@ -302,7 +456,11 @@ then calls `GET /videos/{id}` for metadata and progressive `files` / `download`
 MP4s. Unlisted links keep their `h=` hash. The largest rendition is preferred;
 if a signed CDN URL returns 403, the media proxy falls back to the next
 rendition. Private, password-protected and domain-restricted videos cannot be
-resolved without the owner's token.
+resolved without the owner's token. When `VIMEO_ACCESS_TOKEN` (or the client
+id/secret pair) is configured, videos that expose no public files are retried
+through the official API with the operator's `video_files` scope; videos that
+still expose nothing return a clear permission message — not every public
+Vimeo video is downloadable, and TokGrab does not claim otherwise.
 
 ### Dailymotion
 
@@ -313,15 +471,48 @@ uses HTTP/2 with a desktop referer and a few fresh retries. It then picks the
 highest-resolution variant, fetches `init.mp4` plus the ordered `.m4s`
 fragments, and streams them as one continuous `video/mp4` through
 `/api/dailymotion/media`. Audio is included in the same fragments. Longer videos
-take a moment to start because the fragments are fetched live.
+take a moment to start because the fragments are fetched live. When
+Dailymotion OAuth credentials are configured, failures fall back to the
+official partner downloads endpoint (`POST /v2/videos/{id}/downloads`,
+`video.read` scope), whose time-limited `cdndirector.dailymotion.com` URLs are
+proxied like any other media. That endpoint requires an eligible partner
+plan with the Stream URL add-on; without it the adapter reports the missing
+permission explicitly rather than pretending downloads exist. `dai.ly` short
+links are expanded to the canonical video URL first.
+
+### Provider credentials
+
+Every tool works out of the box with its native resolver — no keys required.
+The credentialed adapters below are additional fallbacks that only run when
+their environment variables are set (see [Configuration](#configuration) and
+[`.env.example`](.env.example)):
+
+| Platform | Native (no key) | Optional provider layer | Account / payment requirement |
+| --- | --- | --- | --- |
+| Pinterest | Page/state parsing, widget endpoint | GetInSaver (`GETINSAVER_API_KEY`), then InterAPI when `INTERAPI_ENABLED=1` | **Paid** prepaid credits (GetInSaver: 20 free trial credits; InterAPI: per-response credits) |
+| Vimeo | Public API progressive files | Official API (`VIMEO_ACCESS_TOKEN`, or client id/secret) | Free developer account; token needs `public` + `private` + `video_files` scopes. Download files only where the account is authorized |
+| Dailymotion | Metadata + HLS assembly to MP4 | Official downloads API (`DAILYMOTION_CLIENT_ID`/`SECRET`, `video.read`) | **Partner plan with the Stream URL add-on required** for download URLs |
+| VK | Public player parameters | Official `video.get` (`VK_API_TOKEN`) and/or a configured downloader API (`VK_DOWNLOADER_API_*`) | VK token from a VK app; third-party API terms/pricing vary |
+| Threads | Crawler-UA page parsing | EasyDown (`EASYDOWN_API_KEY`) | **Paid** per-parse credits |
+| TikTok | Direct page + TikWM | SnapSave, generic template API | TikWM/SnapSave free public endpoints; generic template is operator-chosen |
+| Instagram | Public embed payload | SnapSave, generic template API | Free public endpoint; generic template is operator-chosen |
+| Facebook | Plugin player + embed | FBDownloader, SnapSave, generic template API | Free public endpoints; generic template is operator-chosen |
+
+When a provider is not configured, its adapter returns `null` and resolution
+falls through to the next layer (ultimately yt-dlp), so missing credentials
+never break a working tool. When a provider *is* configured but the account
+lacks permission (for example Dailymotion without the Stream URL add-on, or a
+Vimeo video that exposes no files), the user gets a clear message instead of a
+fake download link.
 
 ## Docker
 
 The image is based on `node:24-alpine`, runs as the unprivileged `node` user,
-and sets `HOST=0.0.0.0` so the published port works. It also enables Node's
-built-in `fetch` proxy support (`NODE_USE_ENV_PROXY=1`) so `HTTPS_PROXY` can be
-used to reach TikTok and Instagram from cloud IPs. The bundled Windows runtime
-in `tools/` is excluded via `.dockerignore`.
+and sets `HOST=0.0.0.0` so the published port works. The build downloads the
+official yt-dlp binary for the target architecture (x86_64 or aarch64) into
+`/usr/local/bin/yt-dlp`, so the automatic fallback works out of the box. The
+bundled Windows runtime and the Windows yt-dlp binary in `tools/` are excluded
+via `.dockerignore` and `.gitignore`.
 
 ```bash
 docker build -t tokgrab .
@@ -354,64 +545,8 @@ of the app.
 
 > `TRUST_PROXY=1` trusts `X-Forwarded-For`. Only enable it when the app is
 > reachable exclusively through your proxy; otherwise clients can spoof the
-> header to bypass the per-IP rate limit. On Koyeb and Vercel this is detected
-> automatically from the `KOYEB_*` / `VERCEL*` environment variables.
-
-## Deploy on Vercel
-
-The repository ships a Vercel adapter, so no framework or build tooling is
-needed:
-
-- `api/index.js` re-exports the HTTP handler from `server.js`.
-- `vercel-build.js` copies CSS, JS, images and the manifest into
-  `vercel-static/`. HTML is deliberately left out so every page still goes
-  through the server for SEO tags, AdSense injection and consent setup.
-- `vercel.json` rewrites all non-static requests to the function, sets
-  `maxDuration` and bundles `public/` so the HTML files are available at
-  runtime.
-- `.vercelignore` keeps `tools/`, tests and archives out of the upload.
-
-### Deploy
-
-1. Push the project to a Git repository (or run `vercel` from this directory).
-2. Import it at <https://vercel.com/new>. Keep the framework preset on
-   **Other**; Vercel reads the build command and output directory from
-   `vercel.json`.
-3. Add the environment variables for **Production** (and Preview if you use
-   it):
-
-   ```dotenv
-   PUBLIC_ORIGIN=https://tokgrab.example.com
-   CONTACT_EMAIL=support@tokgrab.example.com
-   ADSENSE_CLIENT=ca-pub-1234567890123456
-   GOOGLE_SITE_VERIFICATION=your-search-console-token
-   ```
-
-   `PUBLIC_ORIGIN` is inferred from `VERCEL_PROJECT_PRODUCTION_URL` when
-   omitted, but set it explicitly once a custom domain is attached.
-4. Deploy and check `/api/health`, `/robots.txt`, `/sitemap.xml`, `/ads.txt`,
-   and one tool page. The HTML response should contain the canonical URL and
-   the AdSense script when configured.
-
-### Vercel limits and caveats
-
-- **Function duration** — Hobby functions stop at 300 seconds. The adapter sets
-  `MEDIA_TIMEOUT_MS=290000`, so very large or slow downloads can still be cut
-  off. Pro/Enterprise plans can raise `maxDuration` in `vercel.json` and
-  `MEDIA_TIMEOUT_MS` together.
-- **Streaming** — `/api/media` and ZIP downloads stream through the function.
-  They work, but every byte counts against your Vercel bandwidth and function
-  duration. For heavy download traffic a VPS or container host is cheaper.
-- **Rate limiting** — the per-IP limiter is in memory, so each function
-  instance counts separately and cold starts reset it. It still blocks casual
-  abuse, but it is not a global limiter. Add Vercel WAF or an external store if
-  you need strict limits.
-- **Datacenter IPs** — Vercel Functions run on cloud infrastructure, so TikTok
-  and Instagram may return WAF challenges just as they do on Koyeb. Set
-  `NODE_USE_ENV_PROXY=1` plus `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` to route
-  resolver traffic through a residential proxy.
-- **Commercial use** — Vercel's Hobby plan is for personal, non-commercial
-  projects. A site running AdSense should use a Pro plan.
+> header to bypass the per-IP rate limit. On Koyeb this is detected
+> automatically from the `KOYEB_*` environment variables.
 
 ## Deploy on Koyeb
 
@@ -433,23 +568,13 @@ works from a home connection can return a WAF challenge or a login shell from
 Koyeb even though the same code and version work locally. This is an upstream
 IP-reputation block, not a bug in TokGrab.
 
-TokGrab already retries TikTok's mobile page and Instagram's mobile embed, which
-sometimes get through where the desktop page is challenged. Those fallbacks are
-best-effort. For reliable results, route outbound requests through a residential
-or mobile proxy:
+TokGrab retries TikTok's mobile page and Instagram's mobile embed, which
+sometimes get through where the desktop page is challenged, and then falls back
+to yt-dlp. Those fallbacks are best-effort. If Instagram or Facebook asks for a
+login, mount a cookies file and point `YT_DLP_COOKIES` at it. yt-dlp cannot
+change the server's IP reputation, so some posts will still fail.
 
-```dotenv
-HTTPS_PROXY=http://user:pass@proxy-host:port
-HTTP_PROXY=http://user:pass@proxy-host:port
-NO_PROXY=127.0.0.1,localhost
-```
-
-Add these as **Secrets** in Koyeb and redeploy. The Docker image already sets
-`NODE_USE_ENV_PROXY=1`, so Node's built-in `fetch` uses the proxy for resolver
-and media requests. Use a sticky/residential proxy if possible; shared
-datacenter proxies are blocked just like Koyeb's own IPs.
-
-Without a proxy your options are:
+Without usable cookies your options are:
 
 - Deploy the app on a network with a residential IP (for example, a home server
   behind a tunnel).
@@ -462,18 +587,20 @@ The resolver logs make the cause explicit:
 
 - `[resolve] direct failed: TikTok blocked the direct request (WAF challenge).`
 - `[instagram-resolve] embed returned 429 ...`
-- `[instagram-resolve] Instagram blocked this server IP. ...`
+- `[instagram-resolve] Instagram blocked this server IP and yt-dlp also failed.`
+- `[resolve] yt-dlp fallback failed: ...`
 
 ## One-click VPS install (Ubuntu / Debian)
 
 The included `install-vps.sh` sets up the whole stack on a fresh VPS:
 
 - Node.js 24 LTS
+- The official yt-dlp binary for x86_64, aarch64 or armv7l
 - Nginx as a streaming reverse proxy (`proxy_buffering off`)
 - A hardened systemd service running as the unprivileged `tokgrab` user
 - `/etc/tokgrab/tokgrab.env` with `HOST`, `PORT`, `TRUST_PROXY`,
   `PUBLIC_ORIGIN`, `CONTACT_EMAIL`, `ADSENSE_CLIENT`,
-  `GOOGLE_SITE_VERIFICATION`, `NODE_USE_ENV_PROXY` and optional proxy settings
+  `GOOGLE_SITE_VERIFICATION`, `YT_DLP_PATH` and optional `YT_DLP_COOKIES`
 - UFW on regular VPS hosts; native iptables + `netfilter-persistent` on Oracle
   Cloud (see below)
 - A free Let's Encrypt certificate when you supply a domain
@@ -538,18 +665,19 @@ Then open `http://<public-ip>/` or your domain. Point the domain's DNS `A`
 record at the instance's **public** IP.
 
 Oracle Cloud egress is a datacenter range, so TikTok and Instagram can still be
-IP-blocked. Add the proxy variables to `/etc/tokgrab/tokgrab.env` and restart the
-service:
+IP-blocked even with yt-dlp. For posts that require a login, export cookies from
+a logged-in browser in Netscape format, upload the file, and point the service
+at it:
 
-```dotenv
-NODE_USE_ENV_PROXY=1
-HTTPS_PROXY=http://user:pass@proxy-host:port
-HTTP_PROXY=http://user:pass@proxy-host:port
-NO_PROXY=127.0.0.1,localhost
+```bash
+sudo install -m 600 cookies.txt /etc/tokgrab/cookies.txt
+sudo sed -i '/^YT_DLP_COOKIES=/d' /etc/tokgrab/tokgrab.env
+echo 'YT_DLP_COOKIES=/etc/tokgrab/cookies.txt' | sudo tee -a /etc/tokgrab/tokgrab.env
+sudo systemctl restart tokgrab
 ```
 
-`NODE_USE_ENV_PROXY=1` is written by the installer automatically; add the proxy
-lines only if you have a residential/mobile proxy.
+Cookies expire. Refresh the file and restart the service when Instagram or
+Facebook starts asking for a login again.
 
 ### Manage the service
 
@@ -569,9 +697,10 @@ It preserves the existing environment file and restarts the service:
 sudo bash install-vps.sh
 ```
 
-> The installer excludes `tools/node` (the bundled Windows runtime), `test/`,
-> `.git/`, Windows launcher `start.cmd` and `*.zip` archives when copying to
-> `/opt/tokgrab`.
+> The installer excludes `tools/` (the bundled Windows runtime and
+> `yt-dlp.exe`), `test/`, `.git/`, Windows launcher `start.cmd` and `*.zip`
+> archives when copying to `/opt/tokgrab`. It installs a Linux yt-dlp binary
+> separately.
 
 ## Deploy on a VPS (Ubuntu + Docker + Caddy)
 
@@ -613,11 +742,7 @@ For a systemd install, run `node /opt/tokgrab/server.js` with
 
 ```text
 tiktok-downloader/
-├── server.js              # HTTP server, resolvers, media proxy, SEO/ads routes
-├── api/index.js           # Vercel function entrypoint (re-exports the handler)
-├── vercel.json            # Vercel rewrites, headers and function settings
-├── vercel-build.js        # Copies non-HTML assets to vercel-static/
-├── .vercelignore
+├── server.js              # HTTP server, native resolvers, yt-dlp fallback, media proxy
 ├── public/
 │   ├── index.html         # TikTok UI
 │   ├── pinterest.html     # Pinterest UI
@@ -657,7 +782,9 @@ tiktok-downloader/
 ├── Dockerfile
 ├── docker-compose.yml
 ├── .dockerignore
-├── tools/node/            # portable Node.js (Windows x64, not in image)
+├── tools/
+│   ├── node/              # portable Node.js (Windows x64, not in image)
+│   └── yt-dlp.exe         # Windows fallback binary (auto-detected)
 ├── start.cmd
 ├── package.json
 └── README.md
@@ -689,12 +816,15 @@ tiktok-downloader/
   wait a minute. Behind a proxy, set `TRUST_PROXY=1` (auto-detected on Koyeb).
 - **TikTok/Instagram work locally but fail after deploying to Koyeb, AWS,
   Oracle Cloud, Render, Fly or another cloud** — those platforms use datacenter
-  IP ranges. Set `HTTPS_PROXY`/`HTTP_PROXY` to a residential proxy and keep
-  `NO_PROXY=127.0.0.1,localhost`. The Docker image and VPS installer enable
-  `NODE_USE_ENV_PROXY=1`, so no code change is needed. Check the service logs
-  for `TikTok blocked the direct request` or `Instagram blocked this server IP`.
-  A normal VPS on any cloud provider will usually be blocked too; a residential
-  proxy or a home connection is the reliable fix.
+  IP ranges. TokGrab automatically falls back to yt-dlp, but yt-dlp cannot
+  change the server's IP reputation. Check the service logs for
+  `TikTok blocked the direct request` or
+  `Instagram blocked this server IP and yt-dlp also failed`. For Instagram or
+  Facebook posts that need a login, set `YT_DLP_COOKIES` to a valid Netscape
+  cookies file. Otherwise a residential/home connection is the reliable fix.
+- **yt-dlp is not used** — check the startup line (`yt-dlp fallback: ...`) and
+  run that path with `--version`. Set `YT_DLP_PATH` to the binary explicitly,
+  or to an empty string to disable the fallback.
 - **Paste button does nothing over plain HTTP** — the Clipboard API requires a
   secure context (HTTPS or localhost). `Ctrl+V` still works.
 - **AdSense tags are missing** — set `ADSENSE_CLIENT` and restart. Check the page
