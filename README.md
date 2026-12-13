@@ -133,7 +133,7 @@ discovery files, and the HTTP surface.
 | `DAILYMOTION_CLIENT_ID` + `DAILYMOTION_CLIENT_SECRET` | unset | Dailymotion OAuth client credentials (`video.read`). The `/v2/videos/{id}/downloads` endpoint additionally requires an eligible **partner plan with the Stream URL add-on** — without it the adapter reports that permission requirement instead of failing obscurely. `DAILYMOTION_ACCESS_TOKEN` may be set instead of exchanging client credentials |
 | `VK_API_TOKEN` | unset | Official VK API token tried via `video.get` for accessible videos |
 | `VK_DOWNLOADER_API_KEY` + `VK_DOWNLOADER_API_BASE_URL` | unset | Optional third-party VK downloader API (base URL must be configured; no endpoint is hard-coded). Supports a `{url}` placeholder or a `?url=` query parameter |
-| `EASYDOWN_API_KEY` | unset | EasyDown API key for the Threads fallback (`POST api.easydown.org/api/v1/platforms/threads/parse`). Paid per-parse credits (2 per successful Threads parse). Unset disables this layer |
+| `THREADS_FETCH_TIMEOUT_MS` | `8000` | Per-request timeout for the Threads scraper (crawler page + public `/embed` fallback) |
 
 See [`.env.example`](.env.example) for every variable with placeholders. Provider keys are read server-side only and never exposed to the browser; provider failures are not retried when they would waste paid credits (bad key, permission denied, invalid URL). Which integrations need paid accounts or partner permissions is summarized in [Provider credentials](#provider-credentials) below.
 
@@ -253,7 +253,9 @@ After deploying:
 | `GET /api/v1/health` | Health check (`{success, ok, status, uptime, timestamp}`) |
 | `GET /api/media?u=<url>&dl=1&fn=<name>` | Stream allow-listed media, optionally as a download |
 | `GET /api/ytdlp/media?t=<token>&dl=1&fn=<name>` | Stream a yt-dlp result through a short-lived server-side token |
+| `GET /api/provider/media?t=<token>&dl=1&fn=<name>` | Stream a Cobalt tunnel through a short-lived server-side token |
 | `GET /api/health` | Health check |
+| `GET /api/health/providers` | Cobalt probe status and per-provider attempt counters (alias: `/api/health/cobalt`) |
 | `GET /ads.txt` | Generated AdSense seller record |
 | `GET /robots.txt` | Crawler rules plus sitemap URL |
 | `GET /sitemap.xml` | XML sitemap for all public pages |
@@ -397,20 +399,17 @@ videos and reels; SnapSave is tried next, then yt-dlp. `fb.watch` and
 
 ### Threads
 
-Threads serves a login shell to ordinary anonymous requests, but link-preview
-crawlers receive the full server-rendered post. TokGrab fetches the permalink
-with a crawler user agent, parses the `data-sjs` JSON blobs in the page, and
-finds the object whose `code` matches the request. It then reads
-`video_versions` (highest resolution first), `image_versions2.candidates`
-(largest image first), and `carousel_media` for multi-slide posts. Short
-`/t/<code>` links resolve to the canonical post; `/share/<token>` links are
-retried with a mobile user agent so the redirect exposes the real code.
-Text-only posts, private posts, and posts that only link out to another
-platform are reported clearly instead of returning an unrelated video. When
-native parsing fails and `EASYDOWN_API_KEY` is configured, the post is retried
-through EasyDown's Threads API (paid per-parse credits); its size-variant
-images are collapsed to the best rendition per media item. Private or
-login-gated posts are never bypassed.
+Threads is resolved by scraping, not an API. Threads serves a login shell to
+ordinary anonymous requests, but link-preview crawlers receive the
+server-rendered post: TokGrab fetches the canonical `/@user/post/<code>` page
+with a crawler user agent, parses the `data-sjs` JSON blobs, and reads
+`video_versions` (largest first), `image_versions2.candidates` and
+`carousel_media`. If the canonical page is a shell, the public `/embed`
+variant is tried next, then a mobile user agent. A working scrape costs one
+request (`THREADS_FETCH_TIMEOUT_MS`, default 8s). Text-only, private, or
+deleted posts return one fast clean error; yt-dlp is only consulted when the
+page cannot be read at all. The paid EasyDown Threads API was removed.
+Private or login-gated posts are never bypassed.
 
 ### Instagram
 
@@ -431,6 +430,24 @@ links are parsed from the resulting HTML. Instagram oEmbed is consulted only
 to fill a missing title/author and never gates the download. Private,
 deleted or login-gated posts get a clear error — private content is not and
 cannot be downloaded.
+
+When the operator configures the optional self-hosted providers, Instagram
+resolution runs as a chain — Cobalt → direct embed → SnapSave →
+generic API → yt-dlp (`INSTAGRAM_PROVIDER_ORDER`): the first provider that
+returns usable downloadable media wins, failures are classified (timeout,
+unavailable, rate-limited, empty, private, …) and logged per provider as
+`[instagram-resolve] provider=… status=… reason=…`, and definitive
+private/login/removed verdicts stop the chain with a clean error. Cobalt
+tunnels are streamed through short-lived
+`/api/provider/media` tokens so private service URLs never reach the
+browser. Cobalt is inert until `COBALT_API_URL` is set. Cobalt also acts as
+a fallback step for TikTok, Facebook, Pinterest, Vimeo and Dailymotion
+where upstream supports those platforms (Threads has no Cobalt service and
+goes straight to yt-dlp). Attempts are time-boxed tightly (10s provider
+timeout by default) and a freshly-down Cobalt is skipped instantly. See
+[docs/instagram-providers.md](docs/instagram-providers.md) for deployment
+(Docker Compose runs Cobalt privately beside the app), resource limits,
+and health endpoints.
 
 ### VK
 
@@ -493,7 +510,7 @@ their environment variables are set (see [Configuration](#configuration) and
 | Vimeo | Public API progressive files | Official API (`VIMEO_ACCESS_TOKEN`, or client id/secret) | Free developer account; token needs `public` + `private` + `video_files` scopes. Download files only where the account is authorized |
 | Dailymotion | Metadata + HLS assembly to MP4 | Official downloads API (`DAILYMOTION_CLIENT_ID`/`SECRET`, `video.read`) | **Partner plan with the Stream URL add-on required** for download URLs |
 | VK | Public player parameters | Official `video.get` (`VK_API_TOKEN`) and/or a configured downloader API (`VK_DOWNLOADER_API_*`) | VK token from a VK app; third-party API terms/pricing vary |
-| Threads | Crawler-UA page parsing | EasyDown (`EASYDOWN_API_KEY`) | **Paid** per-parse credits |
+| Threads | Crawler-UA page scraping (+ `/embed` fallback) | yt-dlp when the page is unreadable | Free |
 | TikTok | Direct page + TikWM | SnapSave, generic template API | TikWM/SnapSave free public endpoints; generic template is operator-chosen |
 | Instagram | Public embed payload | SnapSave, generic template API | Free public endpoint; generic template is operator-chosen |
 | Facebook | Plugin player + embed | FBDownloader, SnapSave, generic template API | Free public endpoints; generic template is operator-chosen |
@@ -531,6 +548,13 @@ docker compose up -d --build
 docker compose ps
 docker compose logs -f
 ```
+
+The Compose stack also runs the optional Cobalt service (official
+`ghcr.io/imputnet/cobalt:11` image) on a private network with TokGrab, with
+no published ports, healthchecks, restart policies, and memory/CPU limits.
+TokGrab keeps serving every platform if Cobalt is down. See
+[docs/instagram-providers.md](docs/instagram-providers.md) for
+configuration and RAM guidance.
 
 Optional `.env` file next to `docker-compose.yml`:
 

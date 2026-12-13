@@ -1,0 +1,7 @@
+{
+  "00000000-0000-4000-8000-000000000000": {
+    "name": "tokgrab",
+    "limit": 120,
+    "allowedServices": ["instagram"]
+  }
+}

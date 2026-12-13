@@ -21,6 +21,18 @@ const path = require('node:path');
 const zlib = require('node:zlib');
 const { Readable } = require('node:stream');
 const { spawn } = require('node:child_process');
+const { createProviderMediaStore } = require('./lib/provider-media-store');
+const {
+  ProviderFailure,
+  ProviderFailureCategory,
+} = require('./lib/provider-errors');
+const {
+  parseProviderOrder,
+  runProviderChain,
+  ProviderChainFailure,
+  defaultHasUsableMedia,
+} = require('./lib/providers/fallback');
+const { createCobaltProvider } = require('./lib/providers/cobalt');
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
@@ -129,6 +141,12 @@ const YT_DLP_COOKIES = String(process.env.YT_DLP_COOKIES || '').trim();
 const YT_DLP_TIMEOUT_MS = Math.min(
   Math.max(Number(process.env.YT_DLP_TIMEOUT_MS) || 25_000, 5_000),
   120_000
+);
+// yt-dlp is only a Threads fallback (page scraping runs first), so it gets a
+// tighter budget than the general YT_DLP_TIMEOUT_MS by default.
+const THREADS_YTDLP_TIMEOUT_MS = Math.min(
+  Math.max(Number(process.env.THREADS_YTDLP_TIMEOUT_MS) || 15_000, 5_000),
+  60_000
 );
 const YT_DLP_CACHE_TTL_MS =
   Number(process.env.YT_DLP_CACHE_TTL_MS) || 2 * 60 * 1000;
@@ -824,10 +842,37 @@ function boundedEnvNumber(name, fallback, min, max) {
 }
 
 const EXPAND_TIMEOUT_MS = boundedEnvNumber('EXPAND_TIMEOUT_MS', 8000, 3000, 20000);
-const SNAPSAVE_TIMEOUT_MS = boundedEnvNumber('SNAPSAVE_TIMEOUT_MS', 25000, 5000, 60000);
+const SNAPSAVE_TIMEOUT_MS = boundedEnvNumber('SNAPSAVE_TIMEOUT_MS', 15000, 5000, 60000);
 const FBDOWNLOADER_TIMEOUT_MS = boundedEnvNumber('FBDOWNLOADER_TIMEOUT_MS', 25000, 5000, 60000);
 const GENERIC_API_TIMEOUT_MS = boundedEnvNumber('GENERIC_API_TIMEOUT_MS', 15000, 3000, 60000);
 const PROVIDER_TIMEOUT_MS = boundedEnvNumber('PROVIDER_TIMEOUT_MS', 45000, 5000, 120000);
+
+// --- Instagram provider chain (Cobalt -> existing fallbacks) ----------
+// Cobalt is inert until COBALT_API_URL is set, so existing deployments keep
+// the exact previous behaviour (direct -> snapsave -> generic -> yt-dlp).
+// The order is operator-configurable.
+const INSTAGRAM_PROVIDER_TIMEOUT_MS = boundedEnvNumber('INSTAGRAM_PROVIDER_TIMEOUT_MS', 10000, 3000, 120000);
+const INSTAGRAM_PROVIDER_ORDER = parseProviderOrder(process.env.INSTAGRAM_PROVIDER_ORDER);
+const INSTAGRAM_MAX_CONCURRENT_RESOLVES = boundedEnvNumber('INSTAGRAM_MAX_CONCURRENT_RESOLVES', 5, 1, 20);
+
+function providerEnvDisabled(name) {
+  const raw = String(process.env[name] || '').trim().toLowerCase();
+  return raw === '0' || raw === 'false' || raw === 'no' || raw === 'off';
+}
+
+const COBALT_API_URL = String(process.env.COBALT_API_URL || '').trim().replace(/\/+$/, '');
+const COBALT_API_KEY = String(process.env.COBALT_API_KEY || '').trim();
+const COBALT_ENABLED = !providerEnvDisabled('COBALT_ENABLED');
+const COBALT_CONFIGURED = COBALT_ENABLED && Boolean(COBALT_API_URL);
+const COBALT_VIDEO_QUALITY = String(process.env.COBALT_VIDEO_QUALITY || 'max').trim() || 'max';
+const COBALT_ALWAYS_PROXY = envFlag(process.env.COBALT_ALWAYS_PROXY);
+
+const PROVIDER_HEALTH_TTL_MS = boundedEnvNumber('PROVIDER_HEALTH_TTL_MS', 30000, 0, 300000);
+const PROVIDER_MEDIA_TTL_MS = boundedEnvNumber('PROVIDER_MEDIA_TTL_MS', 15 * 60 * 1000, 30000, 60 * 60 * 1000);
+const PROVIDER_MEDIA_MAX_STREAMS = boundedEnvNumber('PROVIDER_MEDIA_MAX_STREAMS', 8, 1, 32);
+// Fast-fail window: if Cobalt was marked down within this long,
+// later attempts skip it instantly instead of burning a full timeout.
+const PROVIDER_FAST_SKIP_MS = boundedEnvNumber('PROVIDER_FAST_SKIP_MS', 10000, 0, 60000);
 const RESOLVE_CACHE_TTL_MS = boundedEnvNumber('RESOLVE_CACHE_TTL_MS', 120000, 0, 600000);
 const MAX_SHORT_LINK_REDIRECTS = 5;
 const RESOLVE_CACHE_LIMIT = 200;
@@ -1323,11 +1368,13 @@ async function withLimitedRetries(label, fn, options = {}) {
 
 const serviceInFlight = {
   snapsave: 0, fbdownloader: 0, tikwm: 0, generic: 0,
-  getinsaver: 0, interapi: 0, easydown: 0, vimeoapi: 0, dailymotionapi: 0, vkapi: 0,
+  getinsaver: 0, interapi: 0, vimeoapi: 0, dailymotionapi: 0, vkapi: 0,
+  cobalt: 0,
 };
 const SERVICE_CONCURRENCY = {
   snapsave: 4, fbdownloader: 4, tikwm: 6, generic: 4,
-  getinsaver: 4, interapi: 4, easydown: 4, vimeoapi: 4, dailymotionapi: 4, vkapi: 4,
+  getinsaver: 4, interapi: 4, vimeoapi: 4, dailymotionapi: 4, vkapi: 4,
+  cobalt: 4,
 };
 
 function acquireServiceSlot(service) {
@@ -1885,7 +1932,7 @@ function mapYtDlpInfo(info, source, inputUrl) {
   };
 }
 
-function runYtDlp(inputUrl) {
+function runYtDlp(inputUrl, timeoutMs = YT_DLP_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     if (!YT_DLP_PATH) {
       reject(new Error('yt-dlp is not configured'));
@@ -1949,7 +1996,7 @@ function runYtDlp(inputUrl) {
         /* already gone */
       }
       finish(new Error('yt-dlp timed out'));
-    }, YT_DLP_TIMEOUT_MS);
+    }, timeoutMs);
     timer.unref();
 
     child.stdout.on('data', (chunk) => {
@@ -2026,13 +2073,13 @@ function setYtDlpCache(key, data) {
   ytDlpCache.set(key, { at: Date.now(), data });
 }
 
-async function resolveViaYtDlp(source, inputUrl) {
+async function resolveViaYtDlp(source, inputUrl, timeoutMs) {
   const key = `${source}:${inputUrl}`;
   const cached = getYtDlpCache(key);
   if (cached) return cached;
 
   const started = Date.now();
-  const info = await runYtDlp(inputUrl);
+  const info = await runYtDlp(inputUrl, timeoutMs);
   const data = mapYtDlpInfo(info, source, inputUrl);
   if (!data) {
     throw new Error('yt-dlp did not return a downloadable MP4');
@@ -2454,14 +2501,18 @@ function mapThirdPartyDownloads(downloads, platform, title, coverUrl, options = 
   videos.sort((a, b) => qualityScore(b.quality) - qualityScore(a.quality));
   const engine =
     options.engine || (platform === 'facebook' ? 'fbdownloader' : 'snapsave');
+  // Bridged items (Cobalt tunnels) carry a ready-made
+  // token-route URL; everything else goes through the regular media proxy.
+  // The internal upstream URL of a bridged item is never exposed.
+  const urlFor = (item) => item.proxyUrl || mediaProxy(item.url);
+  const downloadFor = (item, filename) =>
+    item.downloadUrl || mediaProxy(item.url, { download: true, filename });
+
   const audioPayload = (base) =>
     audios.length
       ? {
-          url: mediaProxy(audios[0].url),
-          download: mediaProxy(audios[0].url, {
-            download: true,
-            filename: `${base}-audio.${audios[0].format || 'm4a'}`,
-          }),
+          url: urlFor(audios[0]),
+          download: downloadFor(audios[0], `${base}-audio.${audios[0].format || 'm4a'}`),
           title: '',
         }
       : null;
@@ -2470,12 +2521,14 @@ function mapThirdPartyDownloads(downloads, platform, title, coverUrl, options = 
   const makeVideo = () => {
     const primary = videos[0];
     return {
-      url: mediaProxy(videos.map((v) => v.url)),
-      download: mediaProxy(videos.map((v) => v.url), { download: true, filename: `${base}.mp4` }),
+      url: primary.proxyUrl || mediaProxy(videos.map((v) => v.url)),
+      download:
+        primary.downloadUrl ||
+        mediaProxy(videos.map((v) => v.url), { download: true, filename: `${base}.mp4` }),
       qualities: videos.map((v) => ({
         quality: v.quality || (videos.indexOf(v) === 0 ? 'Best' : ''),
-        url: mediaProxy(v.url),
-        download: mediaProxy(v.url, { download: true, filename: `${base}.mp4` }),
+        url: urlFor(v),
+        download: downloadFor(v, `${base}.mp4`),
       })),
     };
   };
@@ -2504,23 +2557,20 @@ function mapThirdPartyDownloads(downloads, platform, title, coverUrl, options = 
     if (item.type === 'video') {
       return {
         kind: 'video',
-        url: mediaProxy(item.url),
+        url: urlFor(item),
         poster: coverUrl ? mediaProxy(coverUrl) : null,
-        source: item.url,
-        download: mediaProxy(item.url, {
-          download: true,
-          filename: `${base}-${index + 1}.mp4`,
-        }),
+        source: item.proxyUrl || item.url,
+        download: downloadFor(item, `${base}-${index + 1}.mp4`),
       };
     }
     return {
       kind: 'image',
-      url: mediaProxy(item.url),
-      source: item.url,
-      download: mediaProxy(item.url, {
-        download: true,
-        filename: `${base}-${index + 1}${item.format ? '.' + item.format : '.jpg'}`,
-      }),
+      url: urlFor(item),
+      source: item.proxyUrl || item.url,
+      download: downloadFor(
+        item,
+        `${base}-${index + 1}${item.format ? '.' + item.format : '.jpg'}`
+      ),
     };
   });
 
@@ -2951,6 +3001,516 @@ function applyProviderMeta(data, meta = {}) {
   return data;
 }
 
+/* ---- Instagram: Cobalt provider ------------------------------------- */
+/*
+ * Both providers are optional and inert unless configured in the
+ * environment. They plug into the same legacy payload mapper as SnapSave
+ * and the other credentialed adapters, so the frontend cannot tell which
+ * provider succeeded. Tunnel/job-file media is bridged through short-lived
+ * server-side tokens (/api/provider/media), modelled on the yt-dlp tokens:
+ * the browser never sees a private service URL and bytes stream end to end.
+ */
+const providerMediaStore = createProviderMediaStore({
+  ttlMs: PROVIDER_MEDIA_TTL_MS,
+  limit: 500,
+});
+let providerMediaStreams = 0;
+
+function providerMediaPath(token, filename) {
+  let result = `/api/provider/media?t=${encodeURIComponent(token)}`;
+  if (filename) result += `&dl=1&fn=${encodeURIComponent(filename)}`;
+  return result;
+}
+
+function mapProviderDownloads(downloads, meta = {}, platform = 'instagram') {
+  const data = mapThirdPartyDownloads(
+    downloads,
+    platform,
+    meta.title || '',
+    meta.coverUrl || null,
+    { engine: meta.engine }
+  );
+  return applyProviderMeta(data, {
+    title: meta.title,
+    author: meta.author,
+    id: meta.id,
+  });
+}
+
+const cobaltDepsBase = {
+  fetchFn: fetch,
+  apiUrl: COBALT_API_URL,
+  apiKey: COBALT_API_KEY,
+  timeoutMs: INSTAGRAM_PROVIDER_TIMEOUT_MS,
+  videoQuality: COBALT_VIDEO_QUALITY,
+  alwaysProxy: COBALT_ALWAYS_PROXY,
+  isAllowedMediaHost,
+  isPrivateOrLocalHost,
+  extensionFromUrl,
+  storeMedia: (descriptor) => providerMediaStore.store(descriptor),
+  providerMediaPath,
+};
+
+const cobaltProvider = createCobaltProvider({
+  ...cobaltDepsBase,
+  mapDownloads: (downloads, meta) =>
+    mapProviderDownloads(downloads, { ...meta, engine: 'cobalt' }, 'instagram'),
+});
+
+// Platforms Cobalt actually supports (verified against upstream
+// service-config.js). Threads has NO Cobalt service upstream, and VK's
+// colon-style URL shapes do not match TokGrab's canonical VK links, so
+// both are deliberately excluded — their existing chains are unchanged.
+const COBALT_PLATFORMS = new Set([
+  'instagram',
+  'tiktok',
+  'facebook',
+  'pinterest',
+  'vimeo',
+  'dailymotion',
+]);
+const cobaltProvidersByPlatform = new Map();
+
+function cobaltProviderForPlatform(platform) {
+  if (platform === 'instagram') return cobaltProvider;
+  let provider = cobaltProvidersByPlatform.get(platform);
+  if (!provider) {
+    provider = createCobaltProvider({
+      ...cobaltDepsBase,
+      mapDownloads: (downloads, meta) =>
+        mapProviderDownloads(downloads, { ...meta, engine: 'cobalt' }, platform),
+    });
+    cobaltProvidersByPlatform.set(platform, provider);
+  }
+  return provider;
+}
+
+async function resolveViaCobalt(url, platform = 'instagram') {
+  if (Date.now() < cobaltCooldownUntil || providerRecentlyDown('cobalt')) {
+    // Recently failed (auth cooldown or fresh "down" health): skip Cobalt
+    // instantly instead of burning a full provider timeout per request.
+    throw new ProviderFailure(
+      ProviderFailureCategory.PROVIDER_UNAVAILABLE,
+      'cobalt skipped (recently unavailable)',
+      { provider: 'cobalt' }
+    );
+  }
+  try {
+    return await withInstagramProviderSlot('cobalt', 'cobalt', () =>
+      cobaltProviderForPlatform(platform).resolve(url)
+    );
+  } catch (error) {
+    if (error && error.noRetry) {
+      cobaltCooldownUntil = Date.now() + 60000;
+    } else if (
+      error &&
+      (error.category === ProviderFailureCategory.PROVIDER_UNAVAILABLE ||
+        error.category === ProviderFailureCategory.PROVIDER_TIMEOUT)
+    ) {
+      setProviderHealth('cobalt', {
+        provider: 'cobalt',
+        configured: COBALT_CONFIGURED,
+        status: 'down',
+        latencyMs: null,
+        detail: error.category,
+        version: null,
+        checkedAt: new Date().toISOString(),
+      });
+    }
+    throw error;
+  }
+}
+
+/**
+ * Cobalt as a plain fallback step for the non-Instagram resolvers
+ * (TikTok/Facebook/Pinterest/Vimeo/Dailymotion). Returns a mapped payload
+ * with usable media, or null so the caller's existing chain continues.
+ * Never throws.
+ */
+async function tryCobaltFallback(url, platform) {
+  if (!COBALT_CONFIGURED || !COBALT_PLATFORMS.has(platform)) return null;
+  const started = Date.now();
+  const logAttempt = (status, category) => {
+    const durationMs = Date.now() - started;
+    recordInstagramProviderAttempt({ provider: 'cobalt', status, category, durationMs });
+    console.log(
+      `[${platform}-resolve] provider=cobalt status=${status} durationMs=${durationMs}` +
+        (category ? ` reason=${category}` : '')
+    );
+  };
+  try {
+    const data = await resolveViaCobalt(url, platform);
+    if (!defaultHasUsableMedia(data)) {
+      logAttempt('failed', ProviderFailureCategory.INVALID_RESPONSE);
+      return null;
+    }
+    logAttempt('success', null);
+    return data;
+  } catch (error) {
+    logAttempt('failed', (error && error.category) || 'INTERNAL_ERROR');
+    return null;
+  }
+}
+
+let instagramProviderInFlight = 0;
+// After an auth/config failure, skip Cobalt briefly instead of paying a
+// doomed round trip on every request.
+let cobaltCooldownUntil = 0;
+const instagramDirectErrors = new Map();
+
+async function withInstagramProviderSlot(service, name, fn) {
+  if (instagramProviderInFlight >= INSTAGRAM_MAX_CONCURRENT_RESOLVES) {
+    throw new ProviderFailure(
+      ProviderFailureCategory.RATE_LIMITED,
+      `${name} concurrency limit reached`,
+      { provider: name }
+    );
+  }
+  if (!acquireServiceSlot(service)) {
+    throw new ProviderFailure(ProviderFailureCategory.RATE_LIMITED, `${name} is busy`, {
+      provider: name,
+    });
+  }
+  instagramProviderInFlight += 1;
+  try {
+    return await fn();
+  } finally {
+    instagramProviderInFlight -= 1;
+    releaseServiceSlot(service);
+  }
+}
+
+function instagramProviderIsConfigured(name) {
+  if (name === 'cobalt') return COBALT_CONFIGURED;
+  if (name === 'generic') return Boolean(genericApiTemplate('instagram'));
+  return true;
+}
+
+const instagramProviders = {
+  cobalt: {
+    name: 'cobalt',
+    resolve: (url) => resolveViaCobalt(url, 'instagram'),
+  },
+  direct: {
+    name: 'direct',
+    resolve: async (url) => {
+      try {
+        return await resolveInstagramDirect(url);
+      } catch (error) {
+        instagramDirectErrors.set(url, error);
+        throw error;
+      }
+    },
+  },
+  snapsave: {
+    name: 'snapsave',
+    resolve: (url) => resolveViaSnapSave(url, 'instagram'),
+  },
+  generic: {
+    name: 'generic',
+    resolve: (url) => resolveViaGenericApi(url, 'instagram'),
+  },
+  ytdlp: {
+    name: 'ytdlp',
+    resolve: (url) => resolveViaYtDlp('instagram', url),
+  },
+};
+
+/* ---- Instagram provider metrics + health ---------------------------- */
+const instagramProviderStats = {};
+const providerHealthSlots = {
+  cobalt: { value: null, at: 0, promise: null },
+};
+
+function providerIsConfigured() {
+  return COBALT_CONFIGURED;
+}
+
+function providerRecentlyDown(name) {
+  if (!PROVIDER_FAST_SKIP_MS) return false;
+  const slot = providerHealthSlots[name];
+  if (!slot || !slot.value || slot.value.status !== 'down') return false;
+  return Date.now() - slot.at <= PROVIDER_FAST_SKIP_MS;
+}
+
+function setProviderHealth(name, value) {
+  const slot = providerHealthSlots[name];
+  if (!slot) return;
+  slot.value = value;
+  slot.at = Date.now();
+}
+
+function recordInstagramProviderAttempt(attempt) {
+  const stats = (instagramProviderStats[attempt.provider] ||= {
+    attempts: 0,
+    successes: 0,
+    failures: 0,
+    timeouts: 0,
+    durationMsTotal: 0,
+  });
+  stats.attempts += 1;
+  stats.durationMsTotal += attempt.durationMs || 0;
+  if (attempt.status === 'success') stats.successes += 1;
+  if (
+    attempt.status === 'failed' &&
+    attempt.category === ProviderFailureCategory.PROVIDER_TIMEOUT
+  ) {
+    stats.timeouts += 1;
+  }
+  if (attempt.provider === 'cobalt') {
+    if (attempt.status === 'success') {
+      setProviderHealth(attempt.provider, {
+        provider: attempt.provider,
+        configured: true,
+        status: 'up',
+        latencyMs: attempt.durationMs,
+        detail: 'ok',
+        version: null,
+        checkedAt: new Date().toISOString(),
+      });
+    } else if (
+      attempt.category === ProviderFailureCategory.PROVIDER_UNAVAILABLE ||
+      attempt.category === ProviderFailureCategory.PROVIDER_TIMEOUT
+    ) {
+      setProviderHealth(attempt.provider, {
+        provider: attempt.provider,
+        configured: true,
+        status: 'down',
+        latencyMs: attempt.durationMs,
+        detail: attempt.category,
+        version: null,
+        checkedAt: new Date().toISOString(),
+      });
+    }
+  }
+}
+
+async function getProviderHealth(name) {
+  const slot = providerHealthSlots[name];
+  const configured = providerIsConfigured(name);
+  if (!configured) {
+    return {
+      provider: name,
+      configured: false,
+      status: 'disabled',
+      latencyMs: null,
+      detail: 'not-configured',
+      version: null,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+  if (slot.value && Date.now() - slot.at < PROVIDER_HEALTH_TTL_MS) return slot.value;
+  if (slot.promise) return slot.promise;
+  slot.promise = (async () => {
+    const probe = await cobaltProvider.checkHealth();
+    const value = {
+      provider: name,
+      configured: true,
+      status: probe.status,
+      latencyMs: probe.latencyMs,
+      detail: probe.detail,
+      version: probe.version || null,
+      checkedAt: new Date().toISOString(),
+    };
+    slot.value = value;
+    slot.at = Date.now();
+    slot.promise = null;
+    return value;
+  })();
+  return slot.promise;
+}
+
+async function handleProviderHealth(req, res, onlyProvider) {
+  if (onlyProvider) {
+    const provider = await getProviderHealth(onlyProvider);
+    return sendJson(res, req, 200, {
+      success: provider.status === 'up' || provider.status === 'unknown',
+      ok: provider.status === 'up',
+      provider: provider.provider,
+      configured: provider.configured,
+      status: provider.status,
+      latencyMs: provider.latencyMs,
+      detail: provider.detail,
+      version: provider.version,
+      checkedAt: provider.checkedAt,
+    });
+  }
+  const cobalt = await getProviderHealth('cobalt');
+  return sendJson(res, req, 200, {
+    success: true,
+    ok: true,
+    providers: {
+      cobalt,
+    },
+    stats: instagramProviderStats,
+    timestamp: new Date().toISOString(),
+  });
+}
+
+/* ---- Bridged provider media (Cobalt tunnels) ------------------------ */
+function providerMediaOriginAllowed(entry) {
+  // Only Cobalt tunnel entries are bridged now (same-origin + /tunnel path,
+  // re-validated here at fetch time, not just at resolve time).
+  return entry.kind === 'cobalt-tunnel' && cobaltProvider.isTunnelUrl(entry.url);
+}
+
+async function handleProviderMedia(req, res, requestUrl) {
+  const token = requestUrl.searchParams.get('t') || '';
+  const entry = providerMediaStore.get(token);
+  if (!entry || !providerMediaOriginAllowed(entry)) {
+    throw new ApiError(404, 'This download link expired. Resolve the link again.');
+  }
+  if (providerMediaStreams >= PROVIDER_MEDIA_MAX_STREAMS) {
+    throw new ApiError(503, 'Too many media streams are active. Try again in a moment.');
+  }
+
+  const download = requestUrl.searchParams.get('dl') === '1';
+  const requestedName = sanitizeFilename(
+    requestUrl.searchParams.get('fn') || entry.filename || 'instagram-media'
+  );
+  const initial = new URL(entry.url);
+
+  providerMediaStreams += 1;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    providerMediaStreams = Math.max(0, providerMediaStreams - 1);
+  };
+
+  const mediaAbort = new AbortController();
+  const timeoutTimer = setTimeout(() => mediaAbort.abort(), MEDIA_TIMEOUT_MS);
+  timeoutTimer.unref();
+  let clientGone = false;
+  res.once('close', () => {
+    clientGone = true;
+    clearTimeout(timeoutTimer);
+    mediaAbort.abort();
+    release();
+  });
+
+  const headers = {
+    'user-agent': DESKTOP_UA,
+    accept: '*/*',
+    'accept-language': 'en-US,en;q=0.9',
+  };
+  if (entry.kind === 'cobalt-tunnel' && COBALT_API_KEY) {
+    headers.authorization = `Api-Key ${COBALT_API_KEY}`;
+  }
+  if (
+    typeof req.headers.range === 'string' &&
+    /^bytes=\d*-\d*(?:\s*,\s*\d*-\d*)*$/.test(req.headers.range.trim())
+  ) {
+    headers.range = req.headers.range.trim();
+  }
+
+  let upstream = null;
+  let current = initial;
+  try {
+    for (let hop = 0; hop <= MAX_SHORT_LINK_REDIRECTS; hop += 1) {
+      const candidate = await fetch(current, {
+        headers,
+        redirect: 'manual',
+        signal: mediaAbort.signal,
+      });
+      const isRedirect = [301, 302, 303, 307, 308].includes(candidate.status);
+      const location = candidate.headers.get('location');
+      if (!isRedirect || !location) {
+        upstream = candidate;
+        break;
+      }
+      await cancelResponseBody(candidate);
+      if (hop === MAX_SHORT_LINK_REDIRECTS) break;
+      let next;
+      try {
+        next = new URL(location, current);
+      } catch {
+        break;
+      }
+      const sameOrigin = next.origin === initial.origin;
+      const allowedCdn =
+        next.protocol === 'https:' &&
+        !isPrivateOrLocalHost(next.hostname) &&
+        isAllowedMediaHost(next.hostname);
+      if (
+        next.username ||
+        next.password ||
+        isPrivateOrLocalHost(next.hostname) ||
+        (!sameOrigin && !allowedCdn) ||
+        (sameOrigin && next.protocol !== initial.protocol)
+      ) {
+        console.warn('[provider-media] blocked redirect to', next.hostname);
+        break;
+      }
+      current = next;
+    }
+  } catch {
+    upstream = null;
+  }
+
+  if (!upstream) {
+    clearTimeout(timeoutTimer);
+    release();
+    if (clientGone) return;
+    throw new ApiError(502, 'Could not reach the media server. Please try again.');
+  }
+
+  const type = (upstream.headers.get('content-type') || '').toLowerCase();
+  const acceptable =
+    !/^(text\/html|application\/json|text\/plain)/.test(type) && isAllowedMediaType(type);
+  if (!((upstream.ok || upstream.status === 206) && acceptable)) {
+    if (upstream.body) upstream.body.cancel().catch(() => {});
+    clearTimeout(timeoutTimer);
+    release();
+    throw new ApiError(
+      502,
+      `The media server returned ${upstream.status}. Try fetching this link again.`
+    );
+  }
+
+  const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+  const pureType = contentType.split(';')[0].trim().toLowerCase();
+  res.statusCode = upstream.status;
+  for (const name of ['content-type', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
+    const value = upstream.headers.get(name);
+    if (value) res.setHeader(name, value);
+  }
+  res.setHeader('content-type', contentType);
+  res.setHeader('cache-control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (!upstream.headers.get('content-encoding')) {
+    const length = upstream.headers.get('content-length');
+    if (length) res.setHeader('content-length', length);
+  }
+  if (download) {
+    let filename = requestedName;
+    if (!/\.[a-z0-9]{2,5}$/i.test(filename)) {
+      filename += CONTENT_TYPE_EXT[pureType] || '.bin';
+    }
+    res.setHeader('content-disposition', contentDisposition(filename));
+  }
+
+  if (req.method === 'HEAD') {
+    res.end();
+    if (upstream.body) upstream.body.cancel().catch(() => {});
+    clearTimeout(timeoutTimer);
+    release();
+    return;
+  }
+
+  const stream = Readable.fromWeb(upstream.body);
+  stream.on('error', () => {
+    release();
+    res.destroy();
+  });
+  stream.on('end', () => {
+    clearTimeout(timeoutTimer);
+    release();
+  });
+  res.on('close', () => stream.destroy());
+  stream.pipe(res);
+}
+
 async function fetchProviderJson(url, options = {}) {
   const res = await fetch(url, {
     method: options.method || 'GET',
@@ -3066,94 +3626,6 @@ async function resolveViaInterApi(normalizedUrl) {
     }, { attempts: 2, baseDelayMs: 700 });
   } finally {
     releaseServiceSlot('interapi');
-  }
-}
-
-/* ---- Threads: EasyDown -------------------------------------------- */
-async function resolveViaEasyDownThreads(normalizedUrl) {
-  const key = String(process.env.EASYDOWN_API_KEY || '').trim();
-  if (!key) return null;
-  if (!acquireServiceSlot('easydown')) {
-    throw providerError(503, 'The downloader service is busy. Please try again in a moment.', 'SERVICE_BUSY', false);
-  }
-  try {
-    return await withLimitedRetries('easydown', async () => {
-      const { res, json } = await fetchProviderJson('https://api.easydown.org/api/v1/platforms/threads/parse', {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${key}`,
-          'content-type': 'application/json',
-          accept: 'application/json',
-        },
-        body: JSON.stringify({ url: normalizedUrl }),
-      });
-      if (res.status === 429) {
-        throw providerError(503, 'Too many requests. Please try again shortly.', 'SERVICE_BUSY', false);
-      }
-      if (!res.ok || !json || (json.status !== undefined && Number(json.status) >= 400)) {
-        throw providerError(502, 'Unable to process this post right now. Please try again.', 'SERVICE_ERROR', res.status >= 500);
-      }
-      const media = (json.data && json.data.media) || json.data || {};
-      const downloads = [];
-
-      // EasyDown returns every size variant of each image. Collapse
-      // variants of the same underlying media (same ig_cache_key) to the
-      // widest one, while keeping distinct carousel items separate.
-      const imageGroups = new Map();
-      for (const image of Array.isArray(media.images) ? media.images : []) {
-        if (!image || !image.url) continue;
-        let groupKey = String(image.url);
-        try {
-          const parsed = new URL(image.url);
-          groupKey = parsed.searchParams.get('ig_cache_key') ||
-            parsed.pathname.split('/').pop() || groupKey;
-        } catch {
-          /* keep raw url as the group */
-        }
-        const current = imageGroups.get(groupKey);
-        if (!current || (Number(image.width) || 0) > (Number(current.width) || 0)) {
-          imageGroups.set(groupKey, image);
-        }
-      }
-      for (const image of imageGroups.values()) {
-        downloads.push({ type: 'image', url: image.url, quality: '', width: image.width, height: image.height });
-      }
-      for (const video of Array.isArray(media.videos) ? media.videos : []) {
-        if (!video || !video.url) continue;
-        const quality = video.quality ||
-          (video.height ? `${video.height}p` : video.width ? `${video.width}p` : '');
-        downloads.push({ type: 'video', url: video.url, quality, width: video.width, height: video.height });
-      }
-      for (const audio of Array.isArray(media.audios) ? media.audios : []) {
-        if (!audio || !audio.url) continue;
-        downloads.push({ type: 'audio', url: audio.url, quality: audio.quality || '' });
-      }
-
-      let classified = providerDownloadsFromItems(downloads);
-      if (!classified.length) {
-        classified = providerDownloadsFromItems(collectGenericMediaValues(json.data || json));
-      }
-      if (!classified.length) {
-        throw providerError(502, 'This post does not contain downloadable media. It may be private or text-only.', 'NO_MEDIA');
-      }
-      const platformData = (json.data && json.data.platformData) || {};
-      const user = platformData.user || {};
-      const data = mapThirdPartyDownloads(
-        classified, 'threads',
-        media.title || platformData.text || '',
-        media.thumbnail || null,
-        { engine: 'easydown' }
-      );
-      return applyProviderMeta(data, {
-        title: platformData.text || media.title || '',
-        author: user.username || '',
-        authorName: user.full_name || user.username || '',
-        duration: media.duration || 0,
-        id: extractThreadsCode(normalizedUrl) || String(platformData.id || ''),
-      });
-    }, { attempts: 2, baseDelayMs: 800 });
-  } finally {
-    releaseServiceSlot('easydown');
   }
 }
 
@@ -3570,7 +4042,7 @@ async function fetchPinterestPage(url, userAgent = DESKTOP_UA) {
       'sec-fetch-site': 'none',
       'upgrade-insecure-requests': '1',
     },
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(10000),
   });
   const html = await res.text();
   return { html, finalUrl: res.url || String(url), status: res.status };
@@ -4572,7 +5044,7 @@ async function fetchFacebookPage(url) {
       'sec-fetch-site': 'none',
       'upgrade-insecure-requests': '1',
     },
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(10000),
   });
   const html = await res.text();
   return { html, finalUrl: res.url || String(url), status: res.status };
@@ -5073,6 +5545,21 @@ function mapThreadsMedia(post, code, finalUrl) {
   };
 }
 
+/* ---- Threads: page scraping ---------------------------------------- */
+/*
+ * Threads serves a login shell to ordinary anonymous requests, but
+ * link-preview crawlers (and mobile clients) receive the server-rendered
+ * post with its JSON blobs. The public /embed page is the most reliable
+ * anonymous entry point for datacenter IPs, so each candidate is tried in
+ * this order: canonical page (crawler UA) -> /embed (crawler UA) ->
+ * mobile UA. Every fetch is time-boxed and the loop stops at the first
+ * parsed post, so a working scrape costs one request.
+ */
+const THREADS_FETCH_TIMEOUT_MS = boundedEnvNumber('THREADS_FETCH_TIMEOUT_MS', 8000, 3000, 20000);
+// Overall cap on the scrape fan-out (canonical/embed x a few UAs). A fully
+// blocked page must not turn into a long chain of sequential fetches.
+const THREADS_SCRAPE_BUDGET_MS = boundedEnvNumber('THREADS_SCRAPE_BUDGET_MS', 15000, 4000, 60000);
+
 async function fetchThreadsPage(url, userAgent) {
   const res = await fetch(url, {
     redirect: 'follow',
@@ -5086,10 +5573,23 @@ async function fetchThreadsPage(url, userAgent) {
       'sec-fetch-site': 'none',
       'upgrade-insecure-requests': '1',
     },
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(THREADS_FETCH_TIMEOUT_MS),
   });
   const html = await res.text();
   return { html, finalUrl: res.url || String(url), status: res.status };
+}
+
+function threadsEmbedUrl(finalUrl) {
+  try {
+    const url = new URL(finalUrl);
+    if (!/\/post\/[A-Za-z0-9_-]+/i.test(url.pathname)) return null;
+    url.pathname = url.pathname.replace(/\/+$/, '') + '/embed';
+    url.search = '';
+    url.hash = '';
+    return url.href;
+  } catch {
+    return null;
+  }
 }
 
 async function resolveThreadsDirect(inputUrl) {
@@ -5100,78 +5600,81 @@ async function resolveThreadsDirect(inputUrl) {
       return '';
     }
   })();
-
   const isShareLink = /\/share\//i.test(inputPath);
   const isShortLink = isShareLink || /\/t\//i.test(inputPath);
 
-  // Short links only redirect to the canonical post for mobile user agents;
-  // crawler and desktop requests can otherwise land on a generic shell.
-  let page = await fetchThreadsPage(
-    inputUrl,
-    isShortLink ? MOBILE_UA : CRAWLER_UAS[0]
-  );
-
-  // For a canonical /@user/post/<code> link the code is known immediately.
-  // For a /share/<token> link we must wait for the redirect to expose the
-  // canonical URL; never treat the share token as a post code.
-  let code = extractThreadsCode(page.finalUrl);
-  if (!code && !isShareLink) {
-    code = extractThreadsCode(inputUrl);
-  }
-
-  let post = code ? parseThreadsPage(page.html, code) : null;
-
-  if (!post) {
-    // Fall back through the other crawler UAs, a desktop request and a mobile
-    // request. The mobile pass is what resolves a stubborn short link.
-    const attempts = [...CRAWLER_UAS.slice(1), DESKTOP_UA, MOBILE_UA];
-    for (const userAgent of attempts) {
-      if (post) break;
-      let retry = null;
-      try {
-        retry = await fetchThreadsPage(inputUrl, userAgent);
-      } catch {
-        continue;
-      }
-      if (retry.status >= 400) continue;
-      code = extractThreadsCode(retry.finalUrl) || code;
-      if (!code) continue;
-      const candidate = parseThreadsPage(retry.html, code);
-      if (candidate) {
-        post = candidate;
-        page = retry;
-        break;
-      }
-      if (retry.html.length > page.html.length) page = retry;
-    }
-  }
-
-  if (!post) {
-    if (
-      /[?&]error=(?:invalid_post|post_unavailable|unavailable)/i.test(
-        page.finalUrl
-      )
-    ) {
-      throw new ApiError(
-        404,
-        'This Threads post was not found. It may be deleted or private.'
-      );
-    }
-    if (page.status === 404 || page.status === 410) {
-      throw new ApiError(
-        404,
-        'This Threads post was not found. It may be deleted or private.'
-      );
-    }
+  // Short links only redirect to the canonical post for mobile clients;
+  // crawler and desktop requests can land on a generic shell.
+  let page;
+  try {
+    page = await fetchThreadsPage(
+      inputUrl,
+      isShortLink ? MOBILE_UA : CRAWLER_UAS[0]
+    );
+  } catch (error) {
     throw new ApiError(
       502,
-      'Could not read this Threads post. It may be private, deleted, or require login.'
+      'Could not reach Threads. Please try again in a moment.',
+      'SERVICE_ERROR'
     );
   }
 
-  const carouselItems = Array.isArray(post.carousel_media)
-    ? post.carousel_media
-    : [];
+  let code = extractThreadsCode(page.finalUrl);
+  if (!code && !isShareLink) code = extractThreadsCode(inputUrl);
+  let post = code ? parseThreadsPage(page.html, code) : null;
+
+  // Candidate list, cheapest first. Deduplicated by URL+UA and capped so a
+  // broken post cannot trigger a long fetch chain.
+  const candidates = [];
+  const seen = new Set();
+  const addCandidate = (url, userAgent) => {
+    if (!url) return;
+    const key = `${userAgent}\n${url}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ url, userAgent });
+  };
+  for (const userAgent of [...CRAWLER_UAS, MOBILE_UA]) {
+    addCandidate(threadsEmbedUrl(page.finalUrl), userAgent);
+    addCandidate(inputUrl, userAgent);
+  }
+
+  const deadline = Date.now() + THREADS_SCRAPE_BUDGET_MS;
+  for (const candidate of candidates.slice(0, 6)) {
+    if (post || Date.now() >= deadline) break;
+    let retry;
+    try {
+      retry = await fetchThreadsPage(candidate.url, candidate.userAgent);
+    } catch {
+      continue;
+    }
+    if (retry.status >= 400) continue;
+    code = extractThreadsCode(retry.finalUrl) || code || extractThreadsCode(candidate.url);
+    if (!code) continue;
+    const found = parseThreadsPage(retry.html, code);
+    if (found) {
+      post = found;
+      page = retry;
+      break;
+    }
+    if (retry.html.length > page.html.length) page = retry;
+  }
+
+  if (!post) {
+    if (/[?&]error=(?:invalid_post|post_unavailable|unavailable)/i.test(page.finalUrl)) {
+      throw new ApiError(404, 'This Threads post was not found. It may be deleted or private.');
+    }
+    if (page.status === 404 || page.status === 410) {
+      throw new ApiError(404, 'This Threads post was not found. It may be deleted or private.');
+    }
+    throw new ApiError(
+      502,
+      'Could not read this Threads post. It may be private, deleted, or require login.',
+      'NO_MEDIA'
+    );
+  }
+
+  const carouselItems = Array.isArray(post.carousel_media) ? post.carousel_media : [];
   const hasMedia =
     Boolean(pickThreadsVideo(post)) ||
     Boolean(pickThreadsImage(post)) ||
@@ -5179,10 +5682,7 @@ async function resolveThreadsDirect(inputUrl) {
       (item) => Boolean(pickThreadsVideo(item)) || Boolean(pickThreadsImage(item))
     );
   if (!hasMedia) {
-    throw new ApiError(
-      404,
-      'This Threads post does not contain a downloadable video or photo.'
-    );
+    throw new ApiError(404, 'This Threads post does not contain a downloadable video or photo.');
   }
 
   return mapThreadsMedia(post, code, page.finalUrl);
@@ -5427,7 +5927,7 @@ async function fetchInstagramPage(url, userAgent) {
       'sec-fetch-site': 'same-origin',
       'upgrade-insecure-requests': '1',
     },
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(10000),
   });
   const html = await res.text();
   return { html, finalUrl: res.url || String(url), status: res.status };
@@ -6782,6 +7282,9 @@ async function resolveTikTokMedia(info) {
     console.warn('[resolve] tiktok direct failed:', error.message);
   }
   if (!data) {
+    data = await tryCobaltFallback(normalizedUrl, 'tiktok');
+  }
+  if (!data) {
     try {
       data = await resolveViaTikwm(normalizedUrl);
     } catch (error) {
@@ -6838,6 +7341,9 @@ async function resolveFacebookMedia(info) {
     console.warn('[facebook-resolve] direct failed:', error.message);
   }
   if (!data) {
+    data = await tryCobaltFallback(normalizedUrl, 'facebook');
+  }
+  if (!data) {
     try {
       data = await resolveViaFbDownloader(normalizedUrl);
     } catch (error) {
@@ -6877,32 +7383,56 @@ async function resolveFacebookMedia(info) {
 
 async function resolveInstagramMedia(info) {
   const normalizedUrl = info.normalizedUrl;
-  let data = null;
-  let directError = null;
+  instagramDirectErrors.delete(normalizedUrl);
+  let data;
   try {
-    data = await resolveInstagramDirect(normalizedUrl);
+    const result = await runProviderChain(
+      INSTAGRAM_PROVIDER_ORDER,
+      instagramProviders,
+      normalizedUrl,
+      {
+        isConfigured: instagramProviderIsConfigured,
+        logger: (attempt) => {
+          recordInstagramProviderAttempt(attempt);
+          console.log(
+            `[instagram-resolve] provider=${attempt.provider} status=${attempt.status}` +
+              ` durationMs=${attempt.durationMs}` +
+              (attempt.category ? ` reason=${attempt.category}` : '')
+          );
+        },
+      }
+    );
+    data = result.data;
   } catch (error) {
-    directError = error;
-    console.warn('[instagram-resolve] direct failed:', error.message);
-  }
-  if (!data) {
-    try {
-      data = await resolveViaSnapSave(normalizedUrl, 'instagram');
-    } catch (error) {
-      console.warn('[instagram-resolve] snapsave fallback failed:', error.message);
+    if (!(error instanceof ProviderChainFailure)) throw error;
+    const directError = instagramDirectErrors.get(normalizedUrl) || null;
+    instagramDirectErrors.delete(normalizedUrl);
+    // A provider's definitive private/removed/login verdict ends the chain;
+    // surface it cleanly instead of the generic failure text.
+    const terminal = error.terminalFailure;
+    if (terminal && terminal.category === ProviderFailureCategory.PRIVATE_CONTENT) {
+      throw new ApiError(
+        403,
+        'This Instagram post is private and cannot be downloaded.',
+        'UNAVAILABLE'
+      );
     }
-  }
-  if (!data) {
-    try {
-      data = await resolveViaGenericApi(normalizedUrl, 'instagram');
-    } catch (error) {
-      console.warn('[instagram-resolve] generic instagram api failed:', error.message);
+    if (terminal && terminal.category === ProviderFailureCategory.LOGIN_REQUIRED) {
+      throw new ApiError(
+        403,
+        'This Instagram post requires a login and cannot be downloaded anonymously.',
+        'UNAVAILABLE'
+      );
     }
-  }
-  if (!data) {
-    data = await tryYtDlpFallback('instagram', normalizedUrl, 'instagram-resolve');
-  }
-  if (!data) {
+    if (terminal && terminal.category === ProviderFailureCategory.CONTENT_REMOVED) {
+      throw new ApiError(
+        404,
+        'This Instagram post was not found. It may have been deleted.',
+        'UNAVAILABLE'
+      );
+    }
+    // Otherwise preserve the previous behaviour exactly: the direct
+    // resolver's message/status (e.g. Instagram IP block) wins.
     const message =
       directError && directError.status
         ? directError.message
@@ -6951,6 +7481,9 @@ async function resolvePinterestMedia(info) {
     }
   }
   if (!data) {
+    data = await tryCobaltFallback(normalizedUrl, 'pinterest');
+  }
+  if (!data) {
     data = await tryYtDlpFallback('pinterest', normalizedUrl, 'pinterest-resolve');
   }
   if (!data) {
@@ -6968,37 +7501,59 @@ async function resolvePinterestMedia(info) {
 }
 
 async function resolveThreadsMedia(info) {
+  // Threads: page scraping first (crawler UA + public /embed, the only
+  // anonymous path that reliably returns the post), then yt-dlp as a
+  // fallback for builds that ship a Threads extractor. Both attempts are
+  // tightly time-boxed; the standard resolve cache still applies above.
   const normalizedUrl = info.normalizedUrl;
   let data = null;
   let directError = null;
+
+  const directStarted = Date.now();
   try {
     data = await resolveThreadsDirect(normalizedUrl);
+    console.log(
+      `[threads-resolve] provider=scrape status=success durationMs=${Date.now() - directStarted}`
+    );
   } catch (error) {
     directError = error;
-    console.warn('[threads-resolve] direct failed:', error.message);
-  }
-  if (!data) {
-    try {
-      data = await resolveViaEasyDownThreads(normalizedUrl);
-    } catch (error) {
-      console.warn('[threads-resolve] easydown fallback failed:', error.message);
-    }
-  }
-  if (!data) {
-    data = await tryYtDlpFallback('threads', normalizedUrl, 'threads-resolve');
-  }
-  if (!data) {
-    const message =
-      directError && directError.status === 404
-        ? directError.message
-        : 'Could not read this post. It may be private, deleted, or require login.';
-    throw new ApiError(
-      directError && directError.status === 404 ? 404 : 502,
-      message,
-      directError && directError.status === 404 ? 'UNAVAILABLE' : 'NO_MEDIA'
+    console.warn(
+      `[threads-resolve] provider=scrape status=failed durationMs=${Date.now() - directStarted} reason=${
+        (error && error.code) || 'NO_MEDIA'
+      }:`,
+      String((error && error.message) || '').slice(0, 200)
     );
   }
-  return data;
+
+  // A definitive scraper verdict (deleted/private post, or a post with no
+  // video/photo) is final: yt-dlp would fail too, and skipping it keeps
+  // text-only posts fast. Only a blocked/unreadable page falls through.
+  if (!data && directError && directError.status === 404) throw directError;
+
+  if (!data) {
+    const started = Date.now();
+    try {
+      data = await resolveViaYtDlp('threads', normalizedUrl, THREADS_YTDLP_TIMEOUT_MS);
+      console.log(
+        `[threads-resolve] provider=ytdlp status=success durationMs=${Date.now() - started}`
+      );
+    } catch (error) {
+      const reason = /timed out/i.test(String((error && error.message) || ''))
+        ? 'PROVIDER_TIMEOUT'
+        : 'NO_MEDIA';
+      console.warn(
+        `[threads-resolve] provider=ytdlp status=failed durationMs=${Date.now() - started} reason=${reason}:`,
+        String((error && error.message) || '').slice(0, 200)
+      );
+    }
+  }
+
+  if (data) return data;
+  throw new ApiError(
+    502,
+    'Could not read this Threads post. It may be private, deleted, or require login.',
+    'NO_MEDIA'
+  );
 }
 
 async function resolveVkMedia(info) {
@@ -7050,6 +7605,9 @@ async function resolveVimeoMedia(info) {
     }
   }
   if (!data) {
+    data = await tryCobaltFallback(normalizedUrl, 'vimeo');
+  }
+  if (!data) {
     data = await tryYtDlpFallback('vimeo', normalizedUrl, 'vimeo-resolve');
   }
   if (!data) {
@@ -7079,6 +7637,9 @@ async function resolveDailymotionMedia(info) {
     } catch (error) {
       console.warn('[dailymotion-resolve] official api fallback failed:', error.message);
     }
+  }
+  if (!data) {
+    data = await tryCobaltFallback(normalizedUrl, 'dailymotion');
   }
   if (!data) {
     data = await tryYtDlpFallback('dailymotion', normalizedUrl, 'dailymotion-resolve');
@@ -8223,6 +8784,17 @@ async function handleRequest(req, res) {
       }
       return handleV1Health(req, res);
     }
+    if (
+      requestUrl.pathname === '/api/health/providers' ||
+      requestUrl.pathname === '/api/health/cobalt'
+    ) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return methodNotAllowed(res, req, 'GET, HEAD');
+      }
+      const onlyProvider =
+        requestUrl.pathname === '/api/health/cobalt' ? 'cobalt' : null;
+      return await handleProviderHealth(req, res, onlyProvider);
+    }
     if (requestUrl.pathname === '/api/v1/resolve') {
       if (req.method !== 'GET') return methodNotAllowed(res, req, 'GET');
       return await handleV1Resolve(req, res, requestUrl);
@@ -8286,6 +8858,12 @@ async function handleRequest(req, res) {
         return methodNotAllowed(res, req, 'GET, HEAD');
       }
       return await handleYtDlpMedia(req, res, requestUrl);
+    }
+    if (requestUrl.pathname === '/api/provider/media') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return methodNotAllowed(res, req, 'GET, HEAD');
+      }
+      return await handleProviderMedia(req, res, requestUrl);
     }
     if (requestUrl.pathname === '/robots.txt') {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -8372,6 +8950,10 @@ function shutdown(signal) {
 
 function start() {
   console.log(`  yt-dlp fallback: ${YT_DLP_PATH || 'disabled'}`);
+  console.log(
+    `  instagram providers: ${INSTAGRAM_PROVIDER_ORDER.join(' -> ')}` +
+      ` (cobalt: ${COBALT_CONFIGURED ? COBALT_API_URL : 'off'})`
+  );
   if (YT_DLP_COOKIES) console.log(`  yt-dlp cookies: ${YT_DLP_COOKIES}`);
 
   server.listen(PORT, HOST, () => {
@@ -8502,16 +9084,27 @@ module.exports = {
   resolveViaGenericApi,
   resolveViaGetInSaver,
   resolveViaInterApi,
-  resolveViaEasyDownThreads,
   resolveViaVimeoOfficial,
   resolveViaDailymotionOfficial,
   resolveViaVkAdapters,
+  resolveInstagramMedia,
   resolvePinterestMedia,
   resolveThreadsMedia,
+  resolveThreadsDirect,
+  threadsEmbedUrl,
+  getProviderHealth,
+  mapProviderDownloads,
+  tryCobaltFallback,
+  cobaltPlatforms: COBALT_PLATFORMS,
+  handleProviderMedia,
+  providerMediaStore,
+  instagramProviderOrder: INSTAGRAM_PROVIDER_ORDER,
+  instagramProviderStats,
   resolveVkMedia,
   resolveVimeoMedia,
   resolveDailymotionMedia,
   decodeSnapSaveResponse,
+  mapThirdPartyDownloads,
   unpackPackedScript,
   parseFbDownloaderHtml,
   handleV1Resolve,

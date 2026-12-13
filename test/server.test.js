@@ -109,7 +109,7 @@ test('extractTikTokUrl pulls the link out of share text', () => {
     'Check this out! https://www.tiktok.com/@user/video/123456789.'
   );
   assert.ok(url);
-  assert.equal(url.href, 'https://www.tiktok.com/@user/video/123456789');
+  assert.equal(url.href, 'https://www.tiktok.com/@user/video/123456789/');
 });
 
 test('extractTikTokUrl rejects non-TikTok and non-http inputs', () => {

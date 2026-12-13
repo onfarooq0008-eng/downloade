@@ -16,8 +16,70 @@ services:
       # Optional yt-dlp fallback configuration.
       YT_DLP_PATH: "${YT_DLP_PATH:-yt-dlp}"
       YT_DLP_COOKIES: "${YT_DLP_COOKIES:-}"
+      # Self-hosted Cobalt (Instagram first, plus TikTok/Facebook/Pinterest/
+      # Vimeo/Dailymotion fallbacks) on the private "providers" network.
+      # TokGrab still works for every platform if Cobalt is down.
+      COBALT_API_URL: "${COBALT_API_URL:-http://cobalt:9000}"
+      COBALT_API_KEY: "${COBALT_API_KEY:-}"
+      COBALT_ENABLED: "${COBALT_ENABLED:-true}"
+      INSTAGRAM_PROVIDER_ORDER: "${INSTAGRAM_PROVIDER_ORDER:-cobalt,direct,snapsave,generic,ytdlp}"
+    depends_on:
+      - cobalt
     read_only: true
     security_opt:
       - no-new-privileges:true
     tmpfs:
       - /tmp
+    networks:
+      - default
+      - providers
+
+  # Cobalt (https://github.com/imputnet/cobalt) — official image, pinned to
+  # the v11 line per upstream's example compose. No ports are published:
+  # only TokGrab can reach it, over the private "providers" network.
+  cobalt:
+    image: ghcr.io/imputnet/cobalt:11
+    init: true
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    environment:
+      # Must match how TokGrab reaches the instance: tunnel URLs are
+      # generated from this value.
+      API_URL: "http://cobalt:9000/"
+      API_PORT: "9000"
+      # Keep tunnels alive longer than TokGrab's 120s resolve cache.
+      TUNNEL_LIFESPAN: "${COBALT_TUNNEL_LIFESPAN:-900}"
+      RATELIMIT_WINDOW: "60"
+      RATELIMIT_MAX: "${COBALT_RATELIMIT_MAX:-60}"
+      # Optional API-key auth (the network is already private; enable if
+      # you prefer defence in depth): copy deploy/cobalt/keys.example.json
+      # to deploy/cobalt/keys.json, replace the UUID with your own, set the
+      # same UUID as COBALT_API_KEY for TokGrab, then uncomment both lines:
+      # API_KEY_URL: "file:///keys.json"
+    # volumes:
+    #   - ./deploy/cobalt/keys.json:/keys.json:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9000/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+          cpus: "1.0"
+    networks:
+      - providers
+
+# Private bridge network for the Cobalt service: outbound internet works
+# (Cobalt must reach the platforms), but nothing is published inbound —
+# only TokGrab, which is also attached here, can reach port 9000.
+# Deliberately NOT `internal: true`, which would block its egress.
+networks:
+  providers:
+    driver: bridge

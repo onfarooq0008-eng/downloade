@@ -30,6 +30,7 @@ RUN apk add --no-cache curl ca-certificates && \
 # tools/ (portable Windows Node.js and yt-dlp.exe) is excluded via .dockerignore.
 COPY package.json ./
 COPY server.js ./
+COPY lib ./lib
 COPY public ./public
 
 # Run as the unprivileged user that ships with the official Node image.
